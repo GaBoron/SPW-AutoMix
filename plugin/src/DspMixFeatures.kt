@@ -23,6 +23,15 @@ internal data class DspMixFeatures(
     val loudness100ms: FloatArray? = null,
     val phraseBoundaries: FloatArray = boundaries
 ) {
+    // Keep the graph out of the disk cache. Partial and full beat grids can
+    // share audio, so reuse a segmentation only for the same real beats.
+    @Volatile private var sections: Pair<DoubleArray, BooleanArray>? = null
+
+    fun sectionBoundaries(profile: DspProfile): BooleanArray {
+        sections?.takeIf { it.first === profile.beats }?.let { return it.second }
+        return SpotifySections.boundaries(profile, this).also { sections = profile.beats to it }
+    }
+
     fun value(beat: Int, feature: Int) = descriptors[beat * WIDTH + feature].toDouble()
 
     fun timbreMean(from: Double, to: Double): DoubleArray? {

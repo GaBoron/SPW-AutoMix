@@ -101,10 +101,12 @@ internal class Worker(
         BeatModelWorker(cache.resolveSibling("runtime"))
     }
     private val tracks = DspTrackCache(cache, beatModels::get, analysisMode, legacyCache)
+    private val scrubDirectory = cache.resolveSibling("scrub-ratios")
 
     private data class RecommendationKey(
         val a: DspProfile, val b: DspProfile, val algorithm: MixAlgorithm,
-        val featuresA: DspMixFeatures?, val featuresB: DspMixFeatures?
+        val featuresA: DspMixFeatures?, val featuresB: DspMixFeatures?,
+        val dropsA: Set<Double> = emptySet(), val dropsB: Set<Double> = emptySet()
     )
 
     // Profile identities change when a source file changes.
@@ -214,7 +216,7 @@ internal class Worker(
         val first = pendingA.await()
         val second = pendingB.await()
         runInterruptible(Dispatchers.IO) {
-            val plan = recommend(first, second, algorithm).plan
+            val plan = recommend(a, b, first, second, algorithm).plan
             queueCompletion(a, first.first, algorithm)
             queueCompletion(b, second.first, algorithm)
             plan
@@ -229,7 +231,7 @@ internal class Worker(
         val (first, featuresA) = pendingA.await()
         val (second, featuresB) = pendingB.await()
         runInterruptible(Dispatchers.IO) {
-            val recommendation = recommend(first.profile to featuresA, second.profile to featuresB, algorithm)
+            val recommendation = recommend(a, b, first.profile to featuresA, second.profile to featuresB, algorithm)
             PairAnalysis(first, second, recommendation, queueCompletion(a, first.profile, algorithm), queueCompletion(b, second.profile, algorithm))
         }
     }
@@ -238,15 +240,18 @@ internal class Worker(
         if (profile.beatCoverage == BeatCoverage.Full) null else runCatching { tracks.finishInBackground(path, profile, algorithm == MixAlgorithm.Spotify) }.getOrNull()
 
     private fun recommend(
+        pathA: String, pathB: String,
         a: Pair<DspProfile, DspMixFeatures?>, b: Pair<DspProfile, DspMixFeatures?>, algorithm: MixAlgorithm
     ): DspRecommendation {
         val (first, featuresA) = a
         val (second, featuresB) = b
-        val key = if (algorithm == MixAlgorithm.Spotify) RecommendationKey(first, second, algorithm, featuresA, featuresB)
-            else RecommendationKey(first, second, algorithm, null, null)
+        val key = if (algorithm == MixAlgorithm.Spotify) {
+            RecommendationKey(first, second, algorithm, featuresA, featuresB,
+                SpotifyDrops.read(scrubDirectory, pathA, first), SpotifyDrops.read(scrubDirectory, pathB, second))
+        } else RecommendationKey(first, second, algorithm, null, null)
         synchronized(recommendations) { recommendations[key] }?.let { return it }
         val result = if (algorithm == MixAlgorithm.Spotify) {
-            SpotifyMixPlanning.transition(first, second, featuresA, featuresB)
+            SpotifyMixPlanning.transition(first, second, featuresA, featuresB, key.dropsA, key.dropsB)
         } else {
             DspPlanning.transition(first, second)
         }

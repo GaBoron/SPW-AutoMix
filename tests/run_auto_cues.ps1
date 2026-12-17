@@ -39,6 +39,7 @@ try {
         -classpath ($compileClasspath -join ';') "-Xfriend-paths=$pluginClasses" -jvm-target 25 -d $testClasses `
         "$PSScriptRoot/AutoCueTests.kt" "$PSScriptRoot/../test/SpotifyMixTests.kt" `
         "$PSScriptRoot/../test/SpotifySequenceTests.kt" `
+        "$PSScriptRoot/../test/SpotifySectionTests.kt" "$PSScriptRoot/../test/SpotifyCueTests.kt" `
         "$PSScriptRoot/../test/TimeStretchTests.kt" "$PSScriptRoot/../test/LiveTempoTests.kt"
     if ($LASTEXITCODE -ne 0) { throw 'Could not compile the Kotlin cue tests.' }
 

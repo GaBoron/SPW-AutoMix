@@ -38,10 +38,11 @@ internal object SpotifyBlendCost {
         val before = a.meanPower(plan.cueA - CONTEXT, plan.cueA)
         val endB = plan.cueB + (tempo?.sourceSeconds(false) ?: duration)
         val after = b.meanPower(endB, endB + CONTEXT)
-        val steps = ceil(duration / 0.15).toInt().coerceIn(8, 96)
+        val steps = ceil(duration / 0.10).toInt().coerceIn(8, 192)
         var knot = 0
         var sum = 0.0
         var worstDip = 0.0
+        var worstRise = 0.0
         for (i in 0..steps) {
             val u = i.toDouble() / steps
             while (knot < knots.lastIndex - 1 && knots[knot + 1].first < u) knot++
@@ -59,10 +60,14 @@ internal object SpotifyBlendCost {
             val reference = before * (1 - u) + after * u
             val db = MixLoudness.decibels(pa + pb) - MixLoudness.decibels(reference)
             worstDip = maxOf(worstDip, -db)
+            worstRise = maxOf(worstRise, db)
             val voices = x.value(ix, DspMixFeatures.VOICE) * y.value(iy, DspMixFeatures.VOICE)
-            sum += 0.044 * (abs(db) - 0.8).coerceIn(0.0, 14.0) + ga * gb * (voices * 6.0).coerceAtMost(0.5)
+            sum += 0.075 * abs(db).coerceAtMost(14.0) + ga * gb * (voices * 6.0).coerceAtMost(0.5)
         }
-        return sum / (steps + 1) + 0.028 * (worstDip - 3.0).coerceIn(0.0, 12.0)
+        // Check for dropouts independently: an earlier surge can otherwise
+        // hide a second, nearly as large hole at the bass handover.
+        return sum / (steps + 1) + 0.045 * (worstRise - 3.0).coerceIn(0.0, 12.0) +
+            0.09 * (worstDip - 3.0).coerceIn(0.0, 12.0)
     }
 
     private fun DspMixFeatures.indexAt(time: Double): Int {

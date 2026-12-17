@@ -110,7 +110,7 @@ class HostProbe {
                     checkRate(transition); // The host must not apply an additional constant rate.
                     var curves = (List<?>) targets.getArrangedCurvesField().get(call.result);
                     if (hooked && supported) {
-                        if (targets.getDuration().getLong(transition) != 7840L ||
+                        if (targets.getDuration().getLong(transition) != 7830L ||
                             targets.getCueB().getLong(transition) != 2000L || curves.size() != 1)
                             throw new AssertionError("Missing shared tempo clock or automation carrier");
                         var sample = Arrays.stream(host("ParameterEnvelope").getMethods())

@@ -36,7 +36,7 @@ fun main(args: Array<String>) {
     checkPreviewMasterVolume()
     val comparison = SpotifyMixPlanning.transition(outgoing, incoming, outgoingFeatures, incomingFeatures)
     val plan = comparison.plan
-    check(plan.valid() && plan.window(120_000, 120_000)?.durationMs == 7840L) { comparison }
+    check(plan.valid() && plan.window(120_000, 120_000)?.durationMs == 7830L) { comparison }
     val tempo = checkNotNull(plan.beatTempo)
     check(Plan.read(plan.json()) == plan)
     check(Plan.read(plan.copy(snap = false).json()).beatTempo == tempo)
@@ -58,6 +58,8 @@ fun main(args: Array<String>) {
     check(dense.volume == "mix-handoff" && dense.filter == "low-out")
     println("PASS 120/125 BPM four-bar plan, playback window, and adaptive envelope")
     checkBeatSearch(outgoing, outgoingFeatures)
+    checkSpotifySections()
+    checkSpotifyCues(outgoing, outgoingFeatures)
     checkQuietProgramAndGainCurves()
 
     val profiles = listOf(
@@ -83,6 +85,7 @@ fun main(args: Array<String>) {
         check(args.size == 1) { "Expected a scratch directory" }
         checkNativeQueueBatch()
         val root = Files.createTempDirectory(Path.of(args.single()), "spotify-mix-")
+        checkSpotifyDropInput(root, outgoing)
         checkAuditionLoudness(root)
         val a = synthesize(root.resolve("outgoing.wav"), 120.0, doubleArrayOf(196.0, 247.0, 294.0))
         val b = synthesize(root.resolve("incoming.wav"), 125.0, doubleArrayOf(294.0, 370.0, 440.0))
@@ -374,13 +377,18 @@ private fun verifyProgressiveBeats(root: Path, a: String, b: String) = runBlocki
 }
 
 private fun checkBeatClocks(tempo: MixTempo) {
-    check(tempo.rateA(0.0) == 1.0 && tempo.rateB(1.0) == 1.0)
+    check(abs(tempo.rateA(0.0) - 500.0 / 498.75) < 1e-9 && tempo.rateB(1.0) == 1.0)
+    val oldJson = kotlinx.serialization.json.JsonObject(tempo.json() - "interpolation")
+    val old = checkNotNull(MixTempo.read(oldJson))
+    check(abs(old.duration - 7.84) < 1e-9 && old.rateA(0.0) == 1.0 && old != tempo && old.json() == oldJson)
     // Integrate the same rate commands that a host sends at 25 ms intervals.
     var a = 0.0
     var b = 0.0
     var output = 0.0
     for (beat in 1..16) {
         val end = tempo.playbackSeconds(beat * 0.50, true)
+        val expected = beat * 0.50 - 0.02 * beat * (beat + 1) / 32
+        check(abs(end - expected) < 1e-9)
         check(abs(end - tempo.playbackSeconds(beat * 0.48, false)) < 1e-6)
         while (output < end) {
             val step = minOf(0.025, end - output)
