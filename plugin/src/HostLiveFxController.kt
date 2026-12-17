@@ -7,8 +7,10 @@ internal data class LiveTransitionSpec @JvmOverloads constructor(
     val window: TransitionWindow,
     val threeBand: Boolean,
     val reverb: TransitionEffect?,
-    val tempo: MixTempo? = null
+    val tempo: MixTempo? = null,
+    val tempoKey: String? = null
 ) {
+    init { require((tempo == null) == (tempoKey == null)) }
     val active: Boolean get() = threeBand || reverb != null || tempo != null
 }
 
@@ -18,10 +20,9 @@ internal data class LiveTransitionSpec @JvmOverloads constructor(
  */
 internal class HostLiveFxController(
     private val targets: HostLiveSessionTargets,
+    private val retryOriginalSpeed: (String, Any) -> Unit,
     private val onFailure: (String) -> Unit
 ) {
-    val supportsTempo get() = targets.supportsTempo
-
     private class PendingEntry(val planRef: WeakReference<Any>, val spec: LiveTransitionSpec)
 
     private class ActiveSession(
@@ -46,6 +47,14 @@ internal class HostLiveFxController(
     private var closed = false
     private val pending = ArrayDeque<PendingEntry>()
     private val active = HashMap<Any, ActiveSession>()
+    private var failedPair: String? = null
+
+    // Repeated planning of the same pair (including saved transitions) must
+    // stay on the dry clock until playback moves on to another pair.
+    fun permitsTempo(key: String): Boolean = synchronized(stateLock) {
+        if (failedPair != key) failedPair = null
+        !closed && targets.supportsTempo && failedPair == null
+    }
 
     fun register(planObj: Any, spec: LiveTransitionSpec) {
         if (!spec.active) return
@@ -76,58 +85,69 @@ internal class HostLiveFxController(
         }
     }
 
-    fun onInstallEffects(engine: Any?, session: Any?) {
-        if (engine == null || session == null) return
+    fun onInstallEffects(engine: Any?, session: Any?, installed: Boolean) {
+        if (session == null) return
         val planObj = runCatching { targets.sessionPlan.invoke(session) }.getOrNull() ?: return
+        installPending(planObj, session) { spec ->
+            installed && engine != null && install(engine, session, spec)
+        }
+    }
+
+    fun installPending(planObj: Any, session: Any, install: (LiveTransitionSpec) -> Boolean) {
         val spec = consumeSpec(planObj) ?: return
-        val stateKey = runCatching { targets.sessionProcessingState.invoke(session) }.getOrNull() ?: return
+        val result = runCatching { install(spec) }
+        if (result.getOrDefault(false)) return
+        result.exceptionOrNull()?.let { failure ->
+            if (spec.threeBand || spec.reverb != null) onFailure(failure.message ?: failure.javaClass.simpleName)
+        }
+        val key = spec.tempoKey ?: return
+        synchronized(stateLock) {
+            if (closed || failedPair == key) return
+            failedPair = key
+        }
+        // Pisces already sought B and scheduled the mapped duration. Changing
+        // just the plan object here would leave that preparation intact.
+        retryOriginalSpeed(key, session)
+    }
+
+    private fun install(engine: Any, session: Any, spec: LiveTransitionSpec): Boolean {
+        val stateKey = targets.sessionProcessingState.invoke(session) ?: return false
         // Clean up any stale state for the same processing state before attaching new FX handles.
         val stale = synchronized(stateLock) {
-            if (closed) return
+            if (closed) return false
             active.remove(stateKey)
         }
         stale?.let(::detach)
+        val bridge = targets.bassBridgeField.get(engine) ?: return false
+        val outStream = targets.sessionOutgoingStream.invoke(session) ?: return false
+        val inStream = targets.sessionIncomingStream.invoke(session) ?: return false
+        val outChannel = (targets.channelHandle.invoke(outStream) as? Number)?.toInt() ?: 0
+        val inChannel = (targets.channelHandle.invoke(inStream) as? Number)?.toInt() ?: 0
+        if (outChannel == 0 || inChannel == 0) return false
 
+        val clock = spec.tempo?.let { tempo ->
+            val isActive = targets.tempoActive(session) ?: return false
+            HostLiveTempo.attach(outChannel, inChannel, tempo, isActive) ?: return false
+        }
+        var outMidFx = 0
+        var outHighFx = 0
+        var inMidFx = 0
+        var inHighFx = 0
+        var reverbFx = 0
+        val state: ActiveSession
         try {
-            val bridge = targets.bassBridgeField.get(engine) ?: return
-            val outStream = targets.sessionOutgoingStream.invoke(session) ?: return
-            val inStream = targets.sessionIncomingStream.invoke(session) ?: return
-            val outChannel = (targets.channelHandle.invoke(outStream) as? Number)?.toInt() ?: 0
-            val inChannel = (targets.channelHandle.invoke(inStream) as? Number)?.toInt() ?: 0
-            if (outChannel == 0 || inChannel == 0) return
-
-            var outMidFx = 0
-            var outHighFx = 0
-            var inMidFx = 0
-            var inHighFx = 0
-            var reverbFx = 0
-
-            try {
-                if (spec.threeBand) {
-                    outMidFx = createFx(bridge, outChannel, HostBassLiveFilter.FX_TYPE_BQF)
-                    outHighFx = createFx(bridge, outChannel, HostBassLiveFilter.FX_TYPE_BQF)
-                    inMidFx = createFx(bridge, inChannel, HostBassLiveFilter.FX_TYPE_BQF)
-                    inHighFx = createFx(bridge, inChannel, HostBassLiveFilter.FX_TYPE_BQF)
-                    if (outMidFx == 0 || outHighFx == 0 || inMidFx == 0 || inHighFx == 0) {
-                        error("无法挂载三频段 BQF 效果器")
-                    }
-                }
-                if (spec.reverb != null) {
-                    reverbFx = createFx(bridge, outChannel, HostBassLiveFilter.FX_TYPE_FREEVERB)
-                    if (reverbFx == 0) {
-                        error("无法挂载 Freeverb 混响效果器")
-                    }
-                }
-            } catch (failure: Throwable) {
-                removeFxQuietly(bridge, outChannel, outMidFx)
-                removeFxQuietly(bridge, outChannel, outHighFx)
-                removeFxQuietly(bridge, inChannel, inMidFx)
-                removeFxQuietly(bridge, inChannel, inHighFx)
-                removeFxQuietly(bridge, outChannel, reverbFx)
-                throw failure
+            if (spec.threeBand) {
+                outMidFx = createFx(bridge, outChannel, HostBassLiveFilter.FX_TYPE_BQF)
+                outHighFx = createFx(bridge, outChannel, HostBassLiveFilter.FX_TYPE_BQF)
+                inMidFx = createFx(bridge, inChannel, HostBassLiveFilter.FX_TYPE_BQF)
+                inHighFx = createFx(bridge, inChannel, HostBassLiveFilter.FX_TYPE_BQF)
+                check(outMidFx != 0 && outHighFx != 0 && inMidFx != 0 && inHighFx != 0) { "无法挂载三频段 BQF 效果器" }
             }
-
-            val state = ActiveSession(
+            if (spec.reverb != null) {
+                reverbFx = createFx(bridge, outChannel, HostBassLiveFilter.FX_TYPE_FREEVERB)
+                check(reverbFx != 0) { "无法挂载 Freeverb 混响效果器" }
+            }
+            state = ActiveSession(
                 bridge = bridge,
                 spec = spec,
                 outgoingChannel = outChannel,
@@ -137,32 +157,24 @@ internal class HostLiveFxController(
                 inMidFx = inMidFx,
                 inHighFx = inHighFx,
                 reverbFx = reverbFx,
-                tempo = spec.tempo?.let { tempo ->
-                    targets.tempoActive(session)?.let { active -> HostLiveTempo.attach(outChannel, inChannel, tempo, active) }
-                }
+                tempo = clock
             )
             // Apply initial parameters before publishing; roll back all created FX if any write fails.
-            try {
-                applyAtProgress(state, 0.0)
-            } catch (failure: Throwable) {
-                detach(state)
-                throw failure
-            }
-            val (rollback, replaced) = synchronized(stateLock) {
-                if (closed) {
-                    true to null
-                } else {
-                    false to active.put(stateKey, state)
-                }
-            }
-            if (rollback) {
-                detach(state)
-                return
-            }
-            replaced?.let(::detach)
+            applyAtProgress(state, 0.0)
         } catch (failure: Throwable) {
-            if (spec.threeBand || spec.reverb != null) onFailure(failure.message ?: failure.javaClass.simpleName)
+            clock?.close()
+            removeFxQuietly(bridge, outChannel, outMidFx)
+            removeFxQuietly(bridge, outChannel, outHighFx)
+            removeFxQuietly(bridge, inChannel, inMidFx)
+            removeFxQuietly(bridge, inChannel, inHighFx)
+            removeFxQuietly(bridge, outChannel, reverbFx)
+            throw failure
         }
+        val removed = synchronized(stateLock) {
+            if (closed) state else active.put(stateKey, state)
+        }
+        removed?.let(::detach)
+        return removed !== state
     }
 
     fun onUpdateEffects(session: Any?, progress: Double) {

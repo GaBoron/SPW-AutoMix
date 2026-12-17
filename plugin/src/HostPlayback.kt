@@ -316,8 +316,8 @@ internal class HostPlayback(symbols: HostSymbols) {
 
     /** Force SPW's Pisces engine to clear its cached preparedAutomix and re-plan if AutoMix is enabled. */
     @JvmOverloads
-    fun rescheduleAutomix(affectedKey: String? = null): Boolean =
-        runCatching { reschedule.getOrNull()?.refresh(affectedKey) == true }.getOrDefault(false)
+    fun rescheduleAutomix(affectedKey: String? = null, expectedSession: Any? = null): Boolean =
+        runCatching { reschedule.getOrNull()?.refresh(affectedKey, expectedSession) == true }.getOrDefault(false)
 
     fun automixEnabled(): Boolean? = runCatching { reschedule.getOrNull()?.automixEnabled() }.getOrNull()
 
@@ -341,6 +341,8 @@ internal class HostPlayback(symbols: HostSymbols) {
         val idA = trackId.get(a) as String
         val idB = trackId.get(b) as String
         val key = pairKey(idA, idB)
+        val liveFx = liveFxController
+        val tempoAvailable = liveFx?.permitsTempo(key) == true
         val savedPlan = saved[key]
         if (savedPlan?.useHost == true) return "沿用 SPW · 当前曲对"
         val modeName = (mode.get(base) as Enum<*>).name
@@ -460,10 +462,13 @@ internal class HostPlayback(symbols: HostSymbols) {
         if (!selected.valid()) {
             return fallback("曲对参数无效，使用原速回退")
         }
-        val liveFx = liveFxController
-        val p = if (selected.beatTempo != null &&
-            (!spectralOK || liveFx?.supportsTempo != true || !supportsTempo(call.args[2]))) {
-            selected.originalSpeed()
+        val p = if (selected.beatTempo != null && !selected.noMix) {
+            val dry = selected.originalSpeed()
+            // Leave time to invalidate the prepared session and seek both
+            // source cues again if the real channels reject tempo control.
+            val earliest = minOf(selected.window(lenA, lenB)?.startMs ?: 0L, dry.window(lenA, lenB)?.startMs ?: 0L)
+            if (spectralOK && tempoAvailable && supportsTempo(call.args[2]) &&
+                reschedule.getOrNull()?.canRefresh() == true && earliest > posA + 2 * MIN_LEAD_MS) selected else dry
         } else selected
         if (p.noMix) {
             if (lenA <= 0L || lenB <= 0L) return "曲目时长不可用，沿用 SPW"
@@ -547,7 +552,8 @@ internal class HostPlayback(symbols: HostSymbols) {
                     window = window,
                     threeBand = applyLiveThreeBand,
                     reverb = p.effect.takeIf { applyLiveReverb },
-                    tempo = tempo
+                    tempo = tempo,
+                    tempoKey = key.takeIf { tempo != null }
                 )
             )
         }

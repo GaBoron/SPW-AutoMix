@@ -62,6 +62,7 @@ internal class HostLiveSessionTargets(symbols: HostSymbols) {
         // Verify the prepared session's constructor order and cross-check both cancellation
         // flags against the getters used by the host's own effect update guard.
         tempoFlags = runCatching {
+            check(sessionType.owner == symbols.named("com.xuncorp.pisces.automix.PreparedAutomix").owner)
             val names = listOf("nativeTransitionStarted", "completionReached", "cancelled", "cleanupStarted")
             val properties = sessionType.original.takeWhile { it != "<init>" }.filter { it.firstOrNull()?.isLowerCase() == true }
             val first = properties.indexOf(names.first())

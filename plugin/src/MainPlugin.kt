@@ -585,7 +585,13 @@ class MainPlugin(context: PluginContext) : SpwPlugin(context) {
 
             effects.session.onSuccess { sessionTargets ->
                 runCatching {
-                    val controller = HostLiveFxController(sessionTargets) { detail ->
+                    val controller = HostLiveFxController(sessionTargets, { key, session ->
+                        if (activation === state) {
+                            val queued = host.rescheduleAutomix(key, session)
+                            val status = if (queued) "变速挂载失败，已请求原速重排" else "变速挂载失败，宿主未接受原速重排"
+                            updatePlaybackStatus(state, host, status)
+                        }
+                    }) { detail ->
                         val disabledThreeBand = host.liveThreeBand.compareAndSet(true, false)
                         val disabledReverb = host.liveReverb.compareAndSet(true, false)
                         if (disabledThreeBand || disabledReverb) {
@@ -600,9 +606,9 @@ class MainPlugin(context: PluginContext) : SpwPlugin(context) {
                             sessionTargets.installEffects.parameterTypes.map { it.name },
                             object : MethodHook(50) {
                                 override fun after(call: MethodHookParam) {
-                                    if (activation !== state || call.throwable != null) return
-                                    if (call.result != true) return
-                                    controller.onInstallEffects(call.thisObject, call.args.getOrNull(0))
+                                    if (activation !== state) return
+                                    controller.onInstallEffects(call.thisObject, call.args.getOrNull(0),
+                                        call.throwable == null && call.result == true)
                                 }
                             }
                         )

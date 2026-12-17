@@ -81,7 +81,13 @@ class HostProbe {
         if (!sessionTargets.getSupportsTempo() || !targets.supportsTempo(caps) || targets.supportsTempo(null))
             throw new AssertionError("Could not confirm host time stretching and activation guards");
         var pitch = symbols.field(symbols.named(MIX + "HostCapabilities").dataField("pitchPreservingTimeStretch", "Z"));
-        var controller = new HostLiveFxController(sessionTargets, detail -> { throw new AssertionError(detail); });
+        var retries = new ArrayList<String>();
+        var failedSession = new Object();
+        var controller = new HostLiveFxController(sessionTargets, (key, session) -> {
+            if (session != failedSession) throw new AssertionError("Wrong preparation invalidated");
+            retries.add(key);
+            return kotlin.Unit.INSTANCE;
+        }, detail -> { throw new AssertionError(detail); });
         var call = new Call(original.target, original.args.clone(), arranged(baseline));
         call.args[0] = track("A", 120.);
         call.args[1] = track("B", 125.);
@@ -121,6 +127,33 @@ class HostProbe {
                             if ((double) sample.invoke(curves.getFirst(), u) != 0.)
                                 throw new AssertionError("The tempo clock carrier altered the spectrum");
                         }
+                        var attempts = new ArrayList<MixTempo>();
+                        for (int i = 0; i < 2; i++) controller.installPending(transition, failedSession, spec -> {
+                            attempts.add(spec.getTempo());
+                            return HostLiveTempo.Companion.attach(0, 0, spec.getTempo(), () -> true) != null;
+                        });
+                        if (!attempts.equals(List.of(tempo)) || !retries.equals(List.of("1:AB")) ||
+                            controller.permitsTempo("1:AB"))
+                            throw new AssertionError("Missing or recursive fallback after rejected tempo");
+                        for (var saved : List.of(Map.<String, Plan>of(), Map.of("1:AB", plan))) {
+                            call.result = arranged(baseline);
+                            bridge.apply(call, saved, prepared);
+                            var dry = transitionFrom(call.result);
+                            checkRate(dry);
+                            if (targets.getDuration().getLong(dry) != 8000L ||
+                                targets.getCueA().getLong(dry) != 147000L ||
+                                targets.getCueB().getLong(dry) != 1840L ||
+                                !((List<?>) targets.getArrangedCurvesField().get(call.result)).isEmpty())
+                                throw new AssertionError("Tempo failure retained mapped cues, clock or carrier");
+                        }
+                        call.args[1] = track("C", 100.);
+                        call.result = arranged(baseline);
+                        bridge.apply(call, Map.of(), null);
+                        call.args[1] = track("B", 125.);
+                        call.result = arranged(baseline);
+                        bridge.apply(call, Map.of(), prepared);
+                        if (targets.getDuration().getLong(transitionFrom(call.result)) != 7830L)
+                            throw new AssertionError("Tempo fallback persisted after the queue moved on");
                     } else if (targets.getDuration().getLong(transition) != 8000L ||
                                targets.getCueB().getLong(transition) != 1840L || !curves.isEmpty()) {
                         throw new AssertionError("Expected original-speed fallback with aligned middle beats");
