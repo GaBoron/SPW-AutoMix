@@ -3,7 +3,6 @@ package automix
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.log2
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -332,105 +331,8 @@ internal object SpotifyMixPlanning {
         return Track(index, profile.bpmConfidence >= 0.35, intro, outro)
     }
 
-    fun sequence(input: List<Track?>, anchorFirst: Boolean = false): PlaylistSequenceResult {
-        val tracks = input.filterNotNull()
-        val path = ArrayDeque<Track>()
-        val waiting = tracks.toMutableSet()
-        val anchor = input.firstOrNull()?.takeIf { anchorFirst }
-        if (tracks.isNotEmpty()) {
-            val seed = anchor ?: tracks.firstOrNull(Track::reliable) ?: tracks.first()
-            path.add(seed)
-            waiting.remove(seed)
-        }
-        // Extend either end with its directed outgoing-to-incoming cost.
-        // Retain each unused vertex's cost for the unchanged end.
-        val headCosts = DoubleArray(input.size)
-        val tailCosts = DoubleArray(input.size)
-        var updateHead = true
-        var updateTail = true
-        while (waiting.isNotEmpty()) {
-            checkDspInterrupted()
-            var next: Track? = null
-            var prepend = false
-            var best = Double.POSITIVE_INFINITY
-            val head = path.first()
-            val tail = path.last()
-            for (track in waiting) {
-                val i = track.index
-                if (anchor == null && updateHead) headCosts[i] = edgeCost(track, head)
-                if (updateTail) tailCosts[i] = edgeCost(tail, track)
-                val atHead = anchor == null && headCosts[i] < tailCosts[i]
-                val cost = if (atHead) headCosts[i] else tailCosts[i]
-                if (cost < best) {
-                    next = track
-                    prepend = atHead
-                    best = cost
-                }
-            }
-            val selected = checkNotNull(next)
-            waiting.remove(selected)
-            if (prepend) path.addFirst(selected) else path.addLast(selected)
-            updateHead = prepend
-            updateTail = !prepend
-        }
-
-        val ordered = path.toList()
-        val longest = ArrayList<Track>()
-        var start = 0
-        var weak = 0
-        for (i in ordered.indices) {
-            val end = i == ordered.lastIndex || !strong(ordered[i], ordered[i + 1])
-            if (!end) continue
-            if (i < ordered.lastIndex) weak++
-            if (i - start + 1 > longest.size) {
-                longest.clear()
-                longest.addAll(ordered.subList(start, i + 1))
-            }
-            start = i + 1
-        }
-        val missing = input.indices.filter { input[it] == null }
-        if (ordered.isNotEmpty() || missing.isNotEmpty()) {
-            weak += if (ordered.isEmpty()) missing.size - 1 else missing.size
-        }
-        return PlaylistSequenceResult(
-            longest.takeIf { it.size >= 2 }.orEmpty().map(Track::index),
-            ordered.map(Track::index) + missing, ordered.size, weak
-        )
-    }
-
-    private fun strong(a: Track, b: Track): Boolean =
-        a.reliable && b.reliable && Plan.canAlignBeatMatch(a.outro.bpm, b.intro.bpm, 2) &&
-            keyDistance(a.outro.key, b.intro.key) <= 0.6
-
-    private fun edgeCost(a: Track, b: Track): Double {
-        val from = a.outro
-        val to = b.intro
-        val octaves = abs(log2(from.bpm / to.bpm))
-        val tempo = if (a.reliable && b.reliable) {
-            minOf(octaves, abs(octaves - octaves.roundToInt()) + 0.16) * 2.4
-        } else 0.75
-        val key = keyDistance(from.key, to.key)
-        val x = from.timbre
-        val y = to.timbre
-        val timbre = if (x != null && y != null) {
-            x.indices.sumOf { (x[it] - y[it]) * (x[it] - y[it]) } * 0.5
-        } else 0.12
-        val energy = (abs(from.energy - to.energy) / 18.0).coerceAtMost(1.0)
-        val vocalClash = from.voice * to.voice
-        return sqrt(
-            0.50 * tempo * tempo + 0.30 * key * key + 0.10 * timbre +
-                0.10 * energy * energy + 0.08 * vocalClash * vocalClash
-        )
-    }
-
-    private fun keyDistance(a: String?, b: String?): Double {
-        val n = a?.dropLast(1)?.toIntOrNull() ?: return 0.45
-        val m = b?.dropLast(1)?.toIntOrNull() ?: return 0.45
-        val steps = abs(n - m).coerceAtMost(12)
-        val circle = sin(PI * minOf(steps, 12 - steps) / 12)
-        val mode = if (a.last() == b.last()) 0.0 else sin(PI / 12)
-        return sqrt(circle * circle + mode * mode)
-    }
+    fun sequence(input: List<Track?>, anchorFirst: Boolean = false): PlaylistSequenceResult =
+        SpotifySequencing.sequence(input, anchorFirst)
 
     private fun milliseconds(value: Double) = kotlin.math.round(value * 1000.0) / 1000.0
 }

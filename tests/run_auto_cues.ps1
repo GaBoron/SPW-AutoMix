@@ -38,6 +38,7 @@ try {
     & $compilerJava -cp "$kotlinLib/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib `
         -classpath ($compileClasspath -join ';') "-Xfriend-paths=$pluginClasses" -jvm-target 25 -d $testClasses `
         "$PSScriptRoot/AutoCueTests.kt" "$PSScriptRoot/../test/SpotifyMixTests.kt" `
+        "$PSScriptRoot/../test/SpotifySequenceTests.kt" `
         "$PSScriptRoot/../test/TimeStretchTests.kt" "$PSScriptRoot/../test/LiveTempoTests.kt"
     if ($LASTEXITCODE -ne 0) { throw 'Could not compile the Kotlin cue tests.' }
 

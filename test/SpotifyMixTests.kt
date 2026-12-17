@@ -72,6 +72,7 @@ fun main(args: Array<String>) {
     val anchored = SpotifyMixPlanning.sequence(input, anchorFirst = true)
     check(anchored.all.first() == 0 && anchored.all.sorted() == input.indices.toList())
     checkDirectedEdges()
+    checkSpotifySequencing()
     checkOriginalQueueAnchor()
     checkQueueReordering()
     checkPhraseAndForegroundSeparation()
