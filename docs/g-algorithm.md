@@ -30,4 +30,4 @@ G 算法参考 Bittner 等人的 [Automatic Playlist Sequencing and Transitions]
 
 ## 验证
 
-在 Windows 上用 `tests/run_auto_cues.ps1` 的 `-Package`、`-Toolchain` 和 `-HostJar` 参数指定构建包、工具链和 SPW 宿主。测试覆盖队列锚点、段落重复、静音与淡入淡出、常量矩阵、双轨结尾事件、逐拍时间轴与宿主回退。实播还需在 SPW 内确认连续切歌、暂停和外部倍速调整。
+在 Windows 上用 `tests/run_auto_cues.ps1` 的 `-Package`、`-Toolchain` 和 `-HostJar` 参数指定构建包、工具链和 SPW 宿主。测试覆盖队列锚点、段落重复、静音与淡入淡出、常量矩阵、双轨结尾事件、逐拍时间轴与宿主回退。
