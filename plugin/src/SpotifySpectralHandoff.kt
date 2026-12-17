@@ -22,8 +22,8 @@ internal object SpotifySpectralHandoff {
 
     private class Timeline(val profile: DspProfile, private val features: DspMixFeatures?) {
         val loudness = MixLoudness(profile, features)
-        val start get() = loudness.audibleStart
-        val end get() = loudness.audibleEnd
+        val start = maxOf(loudness.audibleStart, features?.audibleStart ?: 0.0)
+        val end = minOf(loudness.audibleEnd, features?.audibleEnd ?: profile.duration)
         val hasGrid get() = profile.bpmConfidence >= 0.35 && profile.beats.size >= 5 && profile.downbeats.isNotEmpty()
 
         // Only use real downbeats. The spectral timeline can contain artificial
@@ -31,11 +31,12 @@ internal object SpotifySpectralHandoff {
         fun downbeatCues(first: Double, last: Double, seconds: Double, outgoing: Boolean): List<Double> {
             val beats = profile.downbeats
             val indices = if (outgoing) beats.indices.reversed() else beats.indices
-            return indices.asSequence().map { beats[it] }
+            val cues = indices.asSequence().map { beats[it] }
                 .filter { it - seconds / 2 in first..last && profile.beats.binarySearch(it) >= 0 }
-                .take(24)
                 .map { it - seconds / 2 }
                 .toList()
+            if (cues.size <= 96) return cues
+            return List(96) { cues[it * cues.lastIndex / 95] }
         }
 
         fun sample(time: Double): DoubleArray {
@@ -70,7 +71,6 @@ internal object SpotifySpectralHandoff {
         val samples: Array<DoubleArray>,
         val power: DoubleArray,
         val context: Double,
-        val skippedProgram: Double,
         val normalization: Double,
         val phraseEdge: Double
     )
@@ -137,13 +137,15 @@ internal object SpotifySpectralHandoff {
         val latest = (track.profile.duration - seconds).coerceAtLeast(0.0)
         val preferred = if (outgoing) track.end - seconds else track.start
         val anchor = preferred.coerceIn(0.0, latest)
-        val first = if (outgoing) (anchor - 12.0).coerceAtLeast(0.0) else anchor
-        // Only search beyond deck B's physical start when its entrance dynamics were measured.
-        val entranceRange = minOf(24.0, track.profile.duration * 0.20)
-        val last = if (outgoing || !track.loudness.detailed) anchor else (anchor + entranceRange).coerceAtMost(latest)
+        // Use the same song-relative region as the beat search. Keep time
+        // sampling bounded on long recordings without clipping the region.
+        val first = if (outgoing) (track.profile.duration * 0.75 - seconds).coerceIn(0.0, anchor) else anchor
+        val last = if (outgoing || !track.loudness.detailed) anchor
+            else (track.profile.duration * 0.20).coerceIn(anchor, latest)
         val cues = if (centered) track.downbeatCues(first, last, seconds, outgoing) else {
-            val steps = ceil((last - first) / 0.40).toInt().coerceAtLeast(1)
-            (0..steps).map { first + (last - first) * it / steps }.distinct()
+            val steps = ceil((last - first) / 0.40).toInt().coerceIn(1, 95)
+            val indices = if (outgoing) steps downTo 0 else 0..steps
+            indices.map { first + (last - first) * it / steps }.distinct()
         }
         val normalization = if (track.profile.lufs > -60.0)
             MixLoudness.power((LOUDNESS_REFERENCE_LUFS - track.profile.lufs).coerceIn(-12.0, 6.0)) else 1.0
@@ -155,10 +157,8 @@ internal object SpotifySpectralHandoff {
             }
             val context = if (outgoing) track.loudness.meanPower(cue - CONTEXT_SECONDS, cue)
                 else track.loudness.meanPower(cue + seconds, cue + seconds + CONTEXT_SECONDS)
-            val skipped = if (outgoing) track.loudness.programBetween(cue + seconds, track.profile.duration)
-                else track.loudness.programBetween(0.0, cue)
             val phraseEdge = 0.45 * track.phraseBoundaryNear(cue) + 0.55 * track.phraseBoundaryNear(cue + seconds)
-            Window(cue, samples, power, context, skipped, normalization, phraseEdge)
+            Window(cue, samples, power, context, normalization, phraseEdge)
         }
     }
 
@@ -187,13 +187,11 @@ internal object SpotifySpectralHandoff {
         bass /= SAMPLES
         vocal /= SAMPLES
         perc /= SAMPLES
-        // Prefer a similar-sounding cue closer to the edge and aligned with major phrase boundaries.
-        val trim = 0.011 * a.skippedProgram + 0.010 * b.skippedProgram
         val phraseBonus = if (fullSpectrum) 0.035 * (a.phraseEdge + b.phraseEdge) * 0.5 else 0.0
-        // Prefer one shared accent when the gain and timbre fit is comparable.
-        // A bad level mismatch or excessive trimming can still outweigh it.
-        val beatBonus = if (centered) 0.065 + (0.5 * perc).coerceAtMost(0.035) else 0.0
-        val fixedCost = trim - phraseBonus - beatBonus +
+        // Reward a shared downbeat once. Rewarding mean percussion as well
+        // favors two simultaneous drum parts that drift apart after that beat.
+        val beatBonus = if (centered) 0.065 else 0.0
+        val fixedCost = -phraseBonus - beatBonus +
             0.08 * sqrt(timbre / SAMPLES) + 0.08 * sqrt(chroma / SAMPLES) + 0.07 * (bars - 1)
         // All bonuses are included above. Remaining fade penalties are non-negative,
         // so neither a losing pair nor a losing partial sum can overtake the winner.
@@ -225,7 +223,7 @@ internal object SpotifySpectralHandoff {
                 val bassStep = xa[DspMixFeatures.BASS] * yb[DspMixFeatures.BASS]
                 val drumClash = xa[DspMixFeatures.PERC] * yb[DspMixFeatures.PERC]
                 cost += 0.04 * (raw + normalized) +
-                    fade.overlap[i] * coexistence * (0.7 * vocalStep + 0.16 * bassStep + 0.65 * drumClash)
+                    fade.overlap[i] * coexistence * (1.5 * vocalStep + 0.23 * bassStep + 1.35 * drumClash)
                 if (fixedCost + cost / SAMPLES >= bestCost) continue@fadeLoop
             }
             // Two different rhythms coincide only at the shared downbeat.

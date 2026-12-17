@@ -38,7 +38,8 @@ internal object SpotifyMixPlanning {
 
     private data class Candidate(
         val plan: Plan, val drift: Double, val bass: Double, val vocalOverlap: Double,
-        val cost: SpotifyCueCosts, val penalty: Double, val absolute: Double, val ratio: BeatRatio
+        val cost: SpotifyCueCosts, val penalty: Double, val absolute: Double, val ratio: BeatRatio,
+        val skipped: Double
     )
 
     private data class Match(val candidate: Candidate, val compared: Int, val grid: Grid)
@@ -103,7 +104,8 @@ internal object SpotifyMixPlanning {
                 // G's existing safeguards use absolute time and dB. A full
                 // min-max range can come from tiny differences between cues;
                 // keep it on the scale of the previous acoustic cost.
-                val ranked = candidates.map { (0.4 * range.score(it.cost) + it.penalty) to it }.sortedBy { it.first }
+                val ranked = candidates.map { (0.4 * range.score(it.cost) + it.penalty) to it }
+                    .sortedWith(compareBy({ it.first }, { it.second.skipped }))
                 var localBest = Double.POSITIVE_INFINITY
                 var winner: Candidate? = null
                 var absoluteCost = 0.0
@@ -310,9 +312,6 @@ internal object SpotifyMixPlanning {
         val endB = cueB + (tempo?.sourceSeconds(false) ?: duration)
         val tail = out.levels.programBetween(endA, a.duration)
         val head = into.levels.programBetween(0.0, cueB)
-        // Keep the full search region for long fades and padded recordings,
-        // but don't sacrifice an entire verse to force a beat match.
-        if (maxOf(head, tail) > 24.0) return null
         val missingDrops = SpotifyCueCosts.missing(x.times[from.end] in out.drops, y.times[to.end] in into.drops)
         val missingSections = SpotifyCueCosts.missing(out.sections[from.end], into.sections[to.end])
         val cost = SpotifyCueCosts(timbre, chroma, quiet / count, 2 * vocals / count, missingDrops, missingSections)
@@ -322,14 +321,13 @@ internal object SpotifyMixPlanning {
             8 -> 0.045 + mask * 0.35
             else -> 0.0
         }
-        // Penalize each additional second of audible program inside the guard.
-        fun trim(seconds: Double) = 0.0035 * seconds + 0.009 * (seconds - 12.0).coerceAtLeast(0.0)
         val absolute = 0.17 * sqrt(timbre / (2 * count)) + 0.17 * harmonicDistance + 0.10 * quiet / count +
             0.24 * vocals / count + SpotifyCueCosts.DROP_WEIGHT * missingDrops / 2 + 0.16 * missingSections / 2
         val penalty = 0.55 * mask + 0.08 * drift / driftLimit + 0.48 * drumDrift + lengthCost +
-            trim(tail) + trim(head) +
             SpotifyBlendCost.screen(plan, out.levels, into.levels, endA, endB)
-        return Candidate(plan, drift, lowOverlap, mask, cost, penalty, absolute, ratio)
+        // Retain more music only to break an acoustic tie. Elapsed seconds
+        // cannot disqualify a better downbeat or section boundary.
+        return Candidate(plan, drift, lowOverlap, mask, cost, penalty, absolute, ratio, head + tail)
     }
 
     data class EdgeProfile(

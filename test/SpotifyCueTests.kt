@@ -29,10 +29,21 @@ internal fun checkSpotifyCues(profile: DspProfile, features: DspMixFeatures) {
     // With all other features tied, the best windows should END at both drops.
     val marked = SpotifyMixPlanning.transition(profile, profile, tail, head, setOf(106.0), setOf(24.0)).plan
     check(marked.cueA + marked.duration == 106.0 && marked.cueB + marked.duration == 24.0) { marked }
-    // The sole otherwise-valid window would discard 28 s of audible music.
+    // A musical boundary 28 s before the end still falls in the last quarter.
     val distant = profile.copy(downbeats = doubleArrayOf(76.0), beats = profile.beats.copyOf(185))
-    val guarded = SpotifyMixPlanning.transition(distant, profile, features.copy(loudness100ms = levels), head).plan
-    check(!guarded.snap && guarded.cueA + guarded.duration > 96.0) { guarded }
+    val early = SpotifyMixPlanning.transition(distant, profile, features.copy(loudness100ms = levels), head).plan
+    check(early.snap && early.cueA + early.duration == 92.0) { early }
+    val smooth = SpotifyMixPlanning.transition(profile, profile, features, features, setOf(92.0), setOf(30.0)).plan
+    check(smooth.cueA + smooth.duration == 92.0 && smooth.cueB + smooth.duration == 30.0) { smooth }
+    // At incompatible tempos, a clean gap in the vocals wins even when the
+    // nearest edit would retain much more of the introduction.
+    val intro = features.descriptors.copyOf()
+    for (i in features.times.indices) {
+        intro[i * DspMixFeatures.WIDTH + DspMixFeatures.VOICE] = if (features.times[i] < 32.0) 0.9f else 0f
+    }
+    val unaligned = SpotifyMixPlanning.transition(profile, profile.copy(duration = 180.0, bpmConfidence = 0.1),
+        features.copy(loudness100ms = levels), features.copy(descriptors = intro, loudness100ms = FloatArray(1800) { -14f })).plan
+    check(!unaligned.snap && unaligned.cueB in 31.0..36.0) { unaligned }
     val ratios = DoubleArray(120) { 0.1 }
     ratios[9] = 1.0
     ratios[19] = 0.7
