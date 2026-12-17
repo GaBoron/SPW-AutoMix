@@ -9,6 +9,7 @@ import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.pow
 import kotlin.math.round
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -42,8 +43,13 @@ internal object DspPreview {
         val before = (window.previewBeforeMs * FRAMES_PER_MS).toInt()
         val overlap = (window.durationMs * FRAMES_PER_MS).toInt()
         require(overlap >= 64) { "过渡太短，无法试听" }
+        val tempo = plan.tempoFor(window)
+        fun sourceFrames(outgoing: Boolean) =
+            if (tempo == null) overlap else (tempo.sourceSeconds(outgoing) * RATE).roundToInt()
+        val sourceA = sourceFrames(outgoing = true)
+        val sourceB = sourceFrames(outgoing = false)
         val after = if (durationB.isFinite()) {
-            val seconds = (durationB - (window.entryMs + window.durationMs) / 1000.0).coerceIn(0.0, 10.0)
+            val seconds = (durationB - (window.entryMs * FRAMES_PER_MS + sourceB).toDouble() / RATE).coerceIn(0.0, 10.0)
             round(seconds * RATE).toInt()
         } else 0
 
@@ -55,8 +61,12 @@ internal object DspPreview {
         val mixB = prefixB
         val framesA = mixA + overlap
         val framesB = mixB + overlap + after
-        val samplesA = DspPcm.read(pathA, RATE, CHANNELS, startA - prefixA, framesA)
-        val samplesB = DspPcm.read(pathB, RATE, CHANNELS, startB - prefixB, framesB)
+        val rawA = DspPcm.read(pathA, RATE, CHANNELS, startA - prefixA, mixA + sourceA)
+        val rawB = DspPcm.read(pathB, RATE, CHANNELS, startB - prefixB, mixB + sourceB + after)
+        val samplesA = if (tempo == null) rawA else
+            DspTimeStretch.stretch(rawA, mixA, sourceA, overlap, tempo, outgoing = true)
+        val samplesB = if (tempo == null) rawB else
+            DspTimeStretch.stretch(rawB, mixB, sourceB, overlap, tempo, outgoing = false)
         val outgoing = splitAndShape(samplesA, framesA, mixA, overlap, window, plan, amplitude(gains.aDb),
             outgoing = true, adjoiningContext = before > 0)
         val incoming = splitAndShape(samplesB, framesB, mixB, overlap, window, plan, amplitude(gains.bDb),

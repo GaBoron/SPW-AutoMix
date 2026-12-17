@@ -6,6 +6,7 @@ import net.bytebuddy.jar.asm.MethodVisitor
 import net.bytebuddy.jar.asm.Opcodes
 import java.lang.reflect.Field
 import java.lang.reflect.Method
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal class HostLiveSessionTargets(symbols: HostSymbols) {
     val installEffects: Method
@@ -21,6 +22,17 @@ internal class HostLiveSessionTargets(symbols: HostSymbols) {
     val sessionOutgoingStream: Method
     val sessionIncomingStream: Method
     val channelHandle: Method
+    private val tempoFlags: List<Field>?
+    val supportsTempo get() = tempoFlags != null
+
+    // Advice still runs when Pisces returns early because the start is held or cancelled.
+    // Bind the atomics once so the mixer callback needs no additional reflection.
+    fun tempoActive(session: Any): (() -> Boolean)? {
+        val fields = tempoFlags ?: return null
+        val flags = runCatching { fields.map { it.get(session) as AtomicBoolean } }.getOrNull() ?: return null
+        val (started, finished, cancelled, cleaning) = flags
+        return { started.get() && !finished.get() && !cancelled.get() && !cleaning.get() }
+    }
 
     init {
         val engine = symbols.named("com.xuncorp.pisces.automix.AutomixExecutionEngine")
@@ -46,6 +58,24 @@ internal class HostLiveSessionTargets(symbols: HostSymbols) {
                 it.symbol.arguments.take(2).toSet() == setOf("Ljava/util/List;", sessionType.descriptor) &&
                 it.symbol.arguments.drop(2) == listOf(engine.descriptor, "D", "D", "D")
         }
+
+        // Verify the prepared session's constructor order and cross-check both cancellation
+        // flags against the getters used by the host's own effect update guard.
+        tempoFlags = runCatching {
+            val names = listOf("nativeTransitionStarted", "completionReached", "cancelled", "cleanupStarted")
+            val properties = sessionType.original.takeWhile { it != "<init>" }.filter { it.firstOrNull()?.isLowerCase() == true }
+            val first = properties.indexOf(names.first())
+            check(first >= 0 && properties.drop(first).take(names.size) == names)
+            val constructor = sessionType.methods.single {
+                it.symbol.name == "<init>" && it.writes.count { field -> field.owner == sessionOwner } >= properties.size
+            }
+            val fields = constructor.writes.filter { it.owner == sessionOwner }.drop(first).take(names.size)
+            check(fields.all { it.descriptor == "Ljava/util/concurrent/atomic/AtomicBoolean;" })
+            val guards = updateMethod.calls.filter { it.owner == sessionOwner }
+                .flatMap { symbols.body(it)?.reads.orEmpty() }
+            check(guards.containsAll(fields.takeLast(2)))
+            fields.map(symbols::field)
+        }.getOrNull()
 
         val setFxSymbol = install.calls.filter { it.descriptor == "(III)Ljava/lang/Object;" }
             .distinct().uniqueHost("BASS 设置 FX")

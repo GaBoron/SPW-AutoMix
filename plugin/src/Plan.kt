@@ -337,7 +337,7 @@ internal data class TransitionWindow(
     }
 }
 
-internal data class Plan(
+internal data class Plan @JvmOverloads constructor(
     val cueA: Double,
     val cueB: Double,
     val bpmA: Double,
@@ -350,9 +350,31 @@ internal data class Plan(
     val effect: TransitionEffect = TransitionEffect.None,
     val eq: String = if (bass) "bass-swap" else "none",
     val snap: Boolean = false,
-    val useHost: Boolean = false
+    val useHost: Boolean = false,
+    val tempo: MixTempo? = null
 ) {
-    val duration get() = bars * 240.0 / bpmA
+    val beatTempo get() = tempo?.takeIf { it.matches(this) }
+    val duration get() = beatTempo?.duration ?: (bars * 240.0 / bpmA)
+
+    fun tempoFor(window: TransitionWindow) = beatTempo?.takeIf {
+        window.leadMs == 0L && window.durationMs == window.nominalMs
+    }
+
+    // A host without a tempo clock can still align the middle of a short blend.
+    fun originalSpeed(): Plan {
+        val map = beatTempo ?: return this
+        if (noMix || useHost) return this
+        val periodA = 60.0 / bpmA
+        val length = listOf(4, 2, 1).firstOrNull { it <= bars && canAlignBeatMatch(bpmA, bpmB, it) } ?: 1
+        val center = (bars * 4 * pivot).roundToInt().coerceIn(2 * length, 4 * bars - 2 * length)
+        val phase = map.beatPhase(center)
+        val centerA = cueA + map.sourcePhase(phase, true) * map.sourceSeconds(true)
+        val centerB = cueB + map.sourcePhase(phase, false) * map.sourceSeconds(false)
+        val lead = minOf(centerA, centerB, 2 * length * periodA)
+        return copy(cueA = centerA - lead, cueB = centerB - lead, bars = length,
+            swap = (lead / (4 * length * periodA)).coerceIn(0.05, 0.95), tempo = null)
+    }
+
     val pivot get() = swap
     val noMix get() = volume == "off"
     val usesSwap: Boolean
@@ -468,6 +490,10 @@ internal data class Plan(
         val effectiveEntry = max(0L, entry)
         val available = minOf(nominal - lead, lengthA - start, lengthB - effectiveEntry)
         if (available < MIN_OVERLAP_MS) return null
+        beatTempo?.let {
+            if (available < nominal || start + (it.sourceSeconds(true) * 1000).roundToLong() > lengthA ||
+                entry + (it.sourceSeconds(false) * 1000).roundToLong() > lengthB) return null
+        }
         return TransitionWindow(start, effectiveEntry, available, lead, nominal)
     }
 
@@ -484,7 +510,7 @@ internal data class Plan(
 
     fun withBars(newBars: Int, lengthA: Long, lengthB: Long): Plan {
         val latestA = (lengthA - MIN_OVERLAP_MS).coerceAtLeast(0L) / 1000.0
-        val adjusted = copy(bars = newBars, cueA = cueA.coerceIn(0.0, latestA))
+        val adjusted = copy(bars = newBars, cueA = cueA.coerceIn(0.0, latestA), tempo = tempo.takeIf { bars == newBars })
         return adjusted.copy(cueB = cueB.coerceIn(adjusted.cueBounds(1, lengthA, lengthB)))
     }
 
@@ -493,6 +519,7 @@ internal data class Plan(
         put("bars", bars); put("volume", volume); put("bass", eq != "none"); put("eq", eq)
         put("swap", swap); put("sync", false); put("filter", filter); put("echo", echo); put("effect", effect.id)
         put("snap", snap); put("useHost", useHost)
+        beatTempo?.let { put("beatTempo", it.json()) }
     }
 
     data class Preset(
@@ -640,7 +667,8 @@ internal data class Plan(
                 effect = effect,
                 eq = eqMode,
                 snap = o["snap"]?.jsonPrimitive?.boolean ?: (o["sync"]?.jsonPrimitive?.boolean ?: false),
-                useHost = o["useHost"]?.jsonPrimitive?.boolean ?: false
+                useHost = o["useHost"]?.jsonPrimitive?.boolean ?: false,
+                tempo = (o["beatTempo"] as? JsonObject)?.let(MixTempo::read)
             )
         }
     }

@@ -75,6 +75,65 @@ class HostProbe {
         return targets.getArrangedPlanField().get(arrangement);
     }
 
+    static void checkTempoRouting(HostPlayback bridge, Call original, Object baseline,
+                                  HostLiveSessionTargets sessionTargets) throws Exception {
+        var caps = create("HostCapabilities");
+        if (!sessionTargets.getSupportsTempo() || !targets.supportsTempo(caps) || targets.supportsTempo(null))
+            throw new AssertionError("Could not confirm host time stretching and activation guards");
+        var pitch = symbols.field(symbols.named(MIX + "HostCapabilities").dataField("pitchPreservingTimeStretch", "Z"));
+        var controller = new HostLiveFxController(sessionTargets, detail -> { throw new AssertionError(detail); });
+        var call = new Call(original.target, original.args.clone(), arranged(baseline));
+        call.args[0] = track("A", 120.);
+        call.args[1] = track("B", 125.);
+        call.args[2] = caps;
+        var a = new ArrayList<Integer>();
+        var b = new ArrayList<Integer>();
+        for (int beat = 0; beat <= 16; beat++) {
+            a.add(beat * 500);
+            b.add(beat * 480);
+        }
+        var tempo = Objects.requireNonNull(MixTempo.Companion.create(a, b));
+        var plan = new Plan(147., 2., 120., 125., 4, "mix-power", false, .5,
+            "none", TransitionEffect.None, "none", true, false, tempo);
+        var prepared = new PreparedAutoMix("1:AB", plan, MixAlgorithm.Spotify, AnalysisAlgorithm.Legacy, 0);
+        var previous = bridge.getLiveFxController();
+        try {
+            for (boolean hooked : List.of(false, true)) {
+                bridge.setLiveFxController(hooked ? controller : null);
+                for (boolean supported : List.of(false, true)) {
+                    pitch.setBoolean(caps, supported);
+                    if (targets.supportsTempo(caps) != supported)
+                        throw new AssertionError("Host pitch preservation capability ignored");
+                    call.result = arranged(baseline);
+                    bridge.apply(call, Map.of(), prepared);
+                    var transition = transitionFrom(call.result);
+                    checkRate(transition); // The host must not apply an additional constant rate.
+                    var curves = (List<?>) targets.getArrangedCurvesField().get(call.result);
+                    if (hooked && supported) {
+                        if (targets.getDuration().getLong(transition) != 7840L ||
+                            targets.getCueB().getLong(transition) != 2000L || curves.size() != 1)
+                            throw new AssertionError("Missing shared tempo clock or automation carrier");
+                        var sample = Arrays.stream(host("ParameterEnvelope").getMethods())
+                            .filter(m -> m.getReturnType() == double.class &&
+                                Arrays.equals(m.getParameterTypes(), new Class<?>[]{double.class}))
+                            .findFirst().orElseThrow();
+                        for (double u : List.of(0., .5, 1.)) {
+                            if ((double) sample.invoke(curves.getFirst(), u) != 0.)
+                                throw new AssertionError("The tempo clock carrier altered the spectrum");
+                        }
+                    } else if (targets.getDuration().getLong(transition) != 8000L ||
+                               targets.getCueB().getLong(transition) != 1840L || !curves.isEmpty()) {
+                        throw new AssertionError("Expected original-speed fallback with aligned middle beats");
+                    }
+                }
+            }
+        } finally {
+            bridge.setLiveFxController(previous);
+            controller.closeAll();
+        }
+        System.out.println("PASS pitch-preserving tempo routing, neutral clock and native-speed fallback");
+    }
+
     static void checkPresetRouting(HostPlayback bridge, Call call, Object baseline) throws Exception {
         var previewOnly = new Plan(155., 3., 100., 100., 4, "smooth", true, .5,
             "high-out", TransitionEffect.ReverbEndFade, "three-band", true, false);
@@ -333,6 +392,7 @@ class HostProbe {
                 sessionTargets.getSessionIncomingStream() == null || sessionTargets.getChannelHandle() == null) {
                 throw new AssertionError("Incomplete HostLiveSessionTargets resolution");
             }
+            checkTempoRouting(bridge, call, baseline, sessionTargets);
         } finally {
             bridge.getLiveHighPass().setValue(false);
         }

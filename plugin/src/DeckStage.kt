@@ -118,7 +118,7 @@ internal fun DeckStage(
 
     fun moveCue(idx: Int, pos: Double, p: Plan): Plan {
         val clamped = pos.coerceIn(p.cueBounds(idx, lengthA, lengthB))
-        return if (idx == 0) p.copy(cueA = clamped) else p.copy(cueB = clamped)
+        return if (idx == 0) p.copy(cueA = clamped, tempo = null) else p.copy(cueB = clamped, tempo = null)
     }
 
     @Composable
@@ -195,9 +195,11 @@ internal fun DeckStage(
         val high = remember(tw.high) { WaveformEnvelope(tw.high) }
 
         val duration = plan.duration
+        val tempo = plan.beatTempo
         val deckBpm = if (idx == 0) plan.bpmA else plan.bpmB
         val raster = remember { WaveformRaster() }
-        val waveform = remember(left, span, tw.duration, low, mid, high, deckBpm, duration, palette) {
+        val waveform = remember(left, span, tw.duration, low, mid, high, deckBpm, duration, tempo, palette) {
+            val clock = DeckClock(plan, outgoing = idx == 0)
             Modifier.cacheWaveform(raster) {
                 val w = size.width
                 val h = size.height
@@ -208,9 +210,9 @@ internal fun DeckStage(
                 drawRect(palette.mixTint, Offset(mixL, 0f), Size(mixW, h))
 
                 val beatStep = 60.0 / deckBpm.coerceIn(30.0, 300.0)
-                val maxBeats = floor(duration / beatStep + 1e-6).toInt()
+                val maxBeats = if (tempo == null) floor(duration / beatStep + 1e-6).toInt() else 4 * plan.bars
                 for (b in 0..maxBeats) {
-                    val frac = (b * beatStep / duration).toFloat()
+                    val frac = (tempo?.beatPhase(b) ?: (b * beatStep / duration)).toFloat()
                     if (frac > 1.001f) break
                     val gx = mixL + mixW * frac.coerceIn(0f, 1f)
                     drawLine(
@@ -223,15 +225,15 @@ internal fun DeckStage(
 
                 val midY = h / 2f
                 val sourceStartX = ((-left / span) * w).toFloat().coerceIn(0f, w)
-                val sourceEndX = (((tw.duration - left) / span) * w).toFloat().coerceIn(0f, w)
+                val sourceEndX = (((clock.displayTime(tw.duration) - left) / span) * w).toFloat().coerceIn(0f, w)
                 if (sourceStartX < sourceEndX) {
                     val lowScale = h * 0.44f
                     val midScale = h * 0.39f
                     val highScale = h * palette.waveHighScale
                     clipRect(left = sourceStartX, right = sourceEndX) {
-                        drawPath(low.path(left, span, w, midY, lowScale), palette.waveLow)
-                        drawPath(mid.path(left, span, w, midY, midScale), palette.waveMid)
-                        drawPath(high.path(left, span, w, midY, highScale), palette.waveHigh)
+                        drawPath(low.path(left, span, w, midY, lowScale, clock), palette.waveLow)
+                        drawPath(mid.path(left, span, w, midY, midScale, clock), palette.waveMid)
+                        drawPath(high.path(left, span, w, midY, highScale, clock), palette.waveHigh)
                     }
                 }
                 drawLine(palette.centerLine, Offset(0f, midY), Offset(w, midY), 0.5.dp.toPx())
@@ -301,10 +303,10 @@ internal fun DeckStage(
                                 var snapMsg: String? = null
                                 if (snapOn) {
                                     for (k in 1 until curPlan.bars) {
-                                        val anchor = k.toDouble() / curPlan.bars
+                                        val anchor = curPlan.beatTempo?.beatPhase(4 * k) ?: (k.toDouble() / curPlan.bars)
                                         if (anchor in range && abs(rawSwap - anchor) * mixWidth <= 6.dp.toPx()) {
                                             rawSwap = anchor
-                                            snapMsg = if (k * 2 == curPlan.bars) "已吸附中点 50%" else "已吸附第 $k 小节"
+                                            snapMsg = if (anchor == 0.5) "已吸附中点 50%" else "已吸附第 $k 小节"
                                             break
                                         }
                                     }
@@ -342,7 +344,7 @@ internal fun DeckStage(
     fun DeckClockLabels(idx: Int) {
         val cue = if (idx == 0) plan.cueA else plan.cueB
         val startTimeLabel = fmtEdgeTime(cue)
-        val endTimeLabel = fmtEdgeTime(cue + plan.duration)
+        val endTimeLabel = fmtEdgeTime(cue + (plan.beatTempo?.sourceSeconds(idx == 0) ?: plan.duration))
         val cornerAlignmentStart = if (idx == 0) Alignment.TopStart else Alignment.BottomStart
         val cornerAlignmentEnd = if (idx == 0) Alignment.TopEnd else Alignment.BottomEnd
         val cornerVerticalPad = if (idx == 0) PaddingValues(top = 4.dp) else PaddingValues(bottom = 4.dp)

@@ -22,22 +22,22 @@ internal object SpotifyMixPlanning {
         val straight get() = strideA == strideB
     }
 
-    private data class Span(val start: Int, val end: Int, val time: Double)
+    private data class Span(val start: Int, val end: Int, val time: Double, val duration: Double) {
+        val bpm = (end - start) * 60.0 / duration
+    }
 
     private class Deck(val profile: DspProfile, val features: DspMixFeatures) {
         val levels = MixLoudness(profile, features)
+        val first = if (levels.detailed) levels.audibleStart else features.audibleStart
+        val last = if (levels.detailed) levels.audibleEnd else features.audibleEnd
     }
 
     private data class Candidate(
-        val a: Span, val cueB: Double, val drift: Double, val driftInBeats: Double,
-        val bars: Int, val costs: DoubleArray, val bass: Double, val vocalOverlap: Double, val pivot: Double,
-        val renderCost: Double, val voiceAFirstHalf: Double, val voiceBFirstHalf: Double,
-        val incomingDropPeak: Double, val bassChange: Double
+        val plan: Plan, val drift: Double, val bass: Double, val vocalOverlap: Double,
+        val score: Double, val ratio: BeatRatio
     )
 
-    private data class Match(val candidate: Candidate, val compared: Int, val grid: Grid, val ratio: BeatRatio)
-
-    private val costWeights = doubleArrayOf(0.17, 0.17, 0.10, 0.14, 0.07, 0.16, 0.11, 0.08)
+    private data class Match(val candidate: Candidate, val compared: Int, val grid: Grid)
 
     fun transition(a: DspProfile, b: DspProfile, x: DspMixFeatures?, y: DspMixFeatures?): DspRecommendation {
         if (x == null || y == null) {
@@ -47,99 +47,60 @@ internal object SpotifyMixPlanning {
             return SpotifySpectralHandoff.plan(a, b, x, y, "拍网可靠度不足")
         }
 
-        val bpmA = a.outroBpm ?: a.bpm
-        val bpmB = b.introBpm ?: b.bpm
-        val ratio = bpmB / bpmA
-        val beatRatio = when {
-            ratio in 1.75..2.25 -> BeatRatio(1, 2)
-            ratio in 0.44..0.57 -> BeatRatio(2, 1)
-            else -> BeatRatio(1, 1)
-        }
         val out = Deck(a, x)
         val into = Deck(b, y)
-        // Prefer musical phrases, then shorter overlaps and regular beats. Native playback keeps each deck's tempo.
-        val match = search(out, into, Grid.Downbeat, beatRatio, intArrayOf(4, 2, 8))
-            ?: search(out, into, Grid.Downbeat, beatRatio, intArrayOf(1))
-            ?: search(out, into, Grid.Beat, beatRatio, intArrayOf(4, 2))
-            ?: search(out, into, Grid.Beat, beatRatio, intArrayOf(1))
+        val match = search(out, into, Grid.Downbeat) ?: search(out, into, Grid.Beat)
             ?: return SpotifySpectralHandoff.plan(a, b, x, y, "原速拍点漂移过大或可用拍点窗口不足")
-
         val chosen = match.candidate
-        val mask = chosen.vocalOverlap
-        val chroma = chosen.costs[1]
-        val bassSwap = chosen.bass > 0.09
-        val slowGentle = (chosen.bars >= 8 || maxOf(bpmA, bpmB) < 95.0) && chosen.bassChange < 0.14
-        val punchyDrop = chosen.bars <= 4 && chosen.incomingDropPeak >= 0.55 && chosen.bass > 0.14 && mask < 0.12
-        val vocalEscort = chosen.voiceAFirstHalf - chosen.voiceBFirstHalf >= 0.18 &&
-            chosen.voiceAFirstHalf >= 0.32 && mask in 0.06..0.28
-        val gentleAmbient = slowGentle && chosen.incomingDropPeak < 0.25 && chosen.bass < 0.14
-        val (volume, eq, filter) = when {
-            punchyDrop -> Triple("dip-cut", "bass-gap", "none")
-            vocalEscort -> Triple("duck-bed", "bass-blend", if (mask > 0.12) "low-out" else "none")
-            gentleAmbient -> Triple("slow-melt", if (bassSwap) "bass-blend" else "none", "low-out-full")
-            else -> {
-                val vol = if (mask > 0.12 || chroma > 0.52) "mix-handoff" else "mix-power"
-                val eqMode = when {
-                    !bassSwap -> "none"
-                    slowGentle -> "bass-blend"
-                    else -> "bass-swap"
-                }
-                val filt = if (mask > 0.22) "low-out" else "none"
-                Triple(vol, eqMode, filt)
-            }
-        }
-        val plan = Plan(
-            cueA = milliseconds(chosen.a.time), cueB = milliseconds(chosen.cueB), bpmA = bpmA, bpmB = bpmB,
-            bars = chosen.bars, volume = volume, bass = eq != "none", swap = chosen.pivot,
-            filter = filter, eq = eq, snap = true
-        )
-        val rhythm = if (match.ratio.straight) match.grid.label else "倍半速${match.grid.label}"
+        val plan = chosen.plan
+        val rhythm = if (chosen.ratio.straight) match.grid.label else "倍半速${match.grid.label}"
+        val timing = if (plan.beatTempo != null) {
+            String.format(Locale.ROOT, "逐拍保调变速 %.1f → %.1f BPM", plan.bpmA, plan.bpmB)
+        } else String.format(Locale.ROOT, "原速偏差最大 %.0f ms", chosen.drift * 1000)
         return DspRecommendation(plan, listOf(
-            "G算法 · 比较 ${match.compared} 组${rhythm}窗口，按音色、色度、响度、人声倾向、段落、能量突变和漂移选点",
-            String.format(Locale.ROOT, "A %.3fs → B %.3fs，%d 小节，原速偏差最大 %.0f ms（%.2f 拍）",
-                plan.cueA, plan.cueB, plan.bars, chosen.drift * 1000, chosen.driftInBeats),
+            "G算法 · 比较 ${match.compared} 组${rhythm}窗口，按乐句、音色、鼓点、人声与混音响度选点",
+            String.format(Locale.ROOT, "A %.3fs → B %.3fs，%d 小节，%s", plan.cueA, plan.cueB, plan.bars, timing),
             String.format(Locale.ROOT, "人声重叠代理 %.0f%% / 低频重叠 %.0f%% · %s + %s + %s",
-                mask * 100, chosen.bass * 100, Plan.volumes.getValue(volume), plan.eq, filter)
+                chosen.vocalOverlap * 100, chosen.bass * 100, Plan.volumes.getValue(plan.volume), plan.eq, plan.filter)
         ))
     }
 
-    private fun search(
-        out: Deck, into: Deck, grid: Grid, ratio: BeatRatio, lengths: IntArray
-    ): Match? {
+    private fun search(out: Deck, into: Deck, grid: Grid): Match? {
         var compared = 0
         var best: Candidate? = null
         var bestCost = Double.POSITIVE_INFINITY
-        val bpmA = out.profile.outroBpm ?: out.profile.bpm
-        val bpmB = into.profile.introBpm ?: into.profile.bpm
-        val step = 60.0 * ratio.strideA / bpmA
-        val incomingStep = 60.0 * ratio.strideB / bpmB
-        if (abs(step - incomingStep) > step * 0.22) return null
+        val lengths = if (grid == Grid.Downbeat) intArrayOf(4, 2, 8, 1) else intArrayOf(4, 2, 1)
+        val ratios = listOf(BeatRatio(1, 1), BeatRatio(1, 2), BeatRatio(2, 1))
+        val entrances = mutableMapOf<Int, List<Span>>()
         for (bars in lengths) {
-            val count = 4 * bars / ratio.strideA
-            val outgoing = spans(out, count * ratio.strideA, grid, outgoing = true)
-            val incoming = spans(into, count * ratio.strideB, grid, outgoing = false)
-            for (from in outgoing) {
-                checkDspInterrupted()
-                for (to in incoming) {
-                    val candidate = evaluate(out, into, from, to, bars, ratio) ?: continue
-                    compared++
-                    // Each component has an absolute scale in evaluate. A lone candidate faces
-                    // the same scale as a candidate from a length with many feasible windows.
-                    val absolute = costWeights.indices.sumOf { costWeights[it] * candidate.costs[it] }
-                    val lengthCost = when (bars) {
-                        2 -> 0.07
-                        8 -> 0.05 + candidate.vocalOverlap * 0.15
-                        else -> 0.0
-                    }
-                    val score = absolute + lengthCost + candidate.renderCost
-                    if (score < bestCost) {
-                        best = candidate
-                        bestCost = score
+            val outgoing = spans(out, 4 * bars, grid, outgoing = true)
+            val shortlist = ArrayList<Candidate>()
+            for (ratio in ratios) {
+                val beats = 4 * bars * ratio.strideB / ratio.strideA
+                val incoming = entrances.getOrPut(beats) { spans(into, beats, grid, outgoing = false) }
+                for (from in outgoing) {
+                    checkDspInterrupted()
+                    for (to in incoming) {
+                        // Compare the local phrase clocks, including half- and double-time
+                        // passages that the track-wide BPM estimate cannot distinguish.
+                        if (abs(to.duration - from.duration) > from.duration * 0.22) continue
+                        val candidate = evaluate(out, into, from, to, bars, ratio) ?: continue
+                        shortlist += candidate
+                        compared++
                     }
                 }
             }
+            // Bound the expensive envelope simulation independently for each length.
+            for (candidate in shortlist.sortedBy { it.score }.take(24)) {
+                val score = candidate.score + SpotifyBlendCost.estimate(candidate.plan, out.levels, into.levels,
+                    out.features, into.features)
+                if (score < bestCost) {
+                    best = candidate
+                    bestCost = score
+                }
+            }
         }
-        return best?.let { Match(it, compared, grid, ratio) }
+        return best?.let { Match(it, compared, grid) }
     }
 
     private fun spans(
@@ -147,8 +108,8 @@ internal object SpotifyMixPlanning {
     ): List<Span> {
         val times = deck.features.times
         // Apply the paper's head and tail regions to the audible span, including quiet program.
-        val first = if (deck.levels.detailed) deck.levels.audibleStart else deck.features.audibleStart
-        val last = if (deck.levels.detailed) deck.levels.audibleEnd else deck.features.audibleEnd
+        val first = deck.first
+        val last = deck.last
         val audibleLength = last - first
         val searchSeconds = if (grid == Grid.Downbeat) 45.0 else 18.0
         val earliestEnd = last - (audibleLength * 0.25).coerceAtMost(searchSeconds)
@@ -167,7 +128,13 @@ internal object SpotifyMixPlanning {
             }
             val audible = if (outgoing) times[end] in earliestEnd..(last + 0.15)
                 else time in (first - 0.25)..latestStart
-            if (audible && time >= first - 0.25) Span(start, end, time) else null
+            if (!audible || time < first - 0.25 || times[end] > deck.profile.duration) return@mapNotNull null
+            val span = Span(start, end, time, times[end] - time)
+            val period = span.duration / beats
+            span.takeIf {
+                it.bpm in 30.0..300.0 &&
+                    (start until end).all { i -> (times[i + 1] - times[i]) / period in 0.65..1.35 }
+            }
         }
     }
 
@@ -178,39 +145,27 @@ internal object SpotifyMixPlanning {
         val b = into.profile
         val x = out.features
         val y = into.features
-        val bpmA = a.outroBpm ?: a.bpm
-        val bpmB = b.introBpm ?: b.bpm
         val count = (from.end - from.start) / ratio.strideA
-        val duration = bars * 240.0 / bpmA
+        val beat = 60.0 / maxOf(from.bpm, to.bpm)
+        val driftLimit = 0.35 * beat
         val deviations = DoubleArray(count + 1) { offset ->
             (y.times[to.start + offset * ratio.strideB] - to.time) -
                 (x.times[from.start + offset * ratio.strideA] - from.time)
         }
         val low = deviations.min()
         val high = deviations.max()
-        // Use the shorter beat for drift, including the intervening beats of a 2:1 pairing.
-        val beat = 60.0 / maxOf(bpmA, bpmB)
-        val driftLimit = 0.35 * beat
-        val latestA = if (out.levels.detailed) out.levels.audibleEnd else x.audibleEnd
+        val tempo = if (ratio.straight && bars >= 2 && minOf(a.bpmConfidence, b.bpmConfidence) >= 0.45 &&
+            maxOf(abs(low), abs(high)) >= 0.024 && abs(to.duration / from.duration - 1.0) < 0.076) {
+            fun offsets(f: DspMixFeatures, span: Span) =
+                (span.start..span.end).map { ((f.times[it] - span.time) * 1000).roundToInt() }
+            MixTempo.fit(offsets(x, from), offsets(y, to))?.takeIf {
+                from.time + it.duration <= a.duration && to.time + it.duration <= b.duration
+            }
+        } else null
+        val duration = tempo?.duration ?: from.duration
         val minShift = maxOf(-to.time, high - driftLimit)
         val maxShift = minOf(b.duration - duration - to.time, low + driftLimit)
-        if (minShift > maxShift || from.time + duration > minOf(a.duration, latestA + 0.2)) return null
-        var shift = (high + low) / 2
-        if (out.levels.detailed && into.levels.detailed) {
-            var weighted = 0.0
-            var evidence = 0.0
-            for (i in 1 until count) {
-                val aLevel = out.levels.level(x.times[from.start + i * ratio.strideA])
-                val bLevel = into.levels.level(y.times[to.start + i * ratio.strideB])
-                val weight = sin(PI * i / count) * MixLoudness.power((aLevel + bLevel) / 2)
-                weighted += weight * deviations[i]
-                evidence += weight
-            }
-            if (evidence > 1e-7) shift = weighted / evidence
-        }
-        shift = shift.coerceIn(minShift, maxShift)
-        val cueB = to.time + shift
-        val drift = maxOf(abs(low - shift), abs(high - shift))
+        if (tempo == null && minShift > maxShift) return null
 
         fun value(features: DspMixFeatures, start: Int, stride: Int, feature: Int): Double {
             val first = features.value(start, feature)
@@ -219,6 +174,7 @@ internal object SpotifyMixPlanning {
 
         var timbre = 0.0
         var chroma = 0.0
+        var percussion = 0.0
         var quiet = 0.0
         var vocals = 0.0
         var vocalOverlap = 0.0
@@ -253,6 +209,8 @@ internal object SpotifyMixPlanning {
             }
             val bassA = value(x, i, ratio.strideA, DspMixFeatures.BASS)
             val bassB = value(y, j, ratio.strideB, DspMixFeatures.BASS)
+            percussion += weight * value(x, i, ratio.strideA, DspMixFeatures.PERC) *
+                value(y, j, ratio.strideB, DspMixFeatures.PERC)
             bass += weight * bassA * bassB
             val combinedBass = (bassA + bassB) * 0.5
             if (prevBass >= 0.0) bassChange += abs(combinedBass - prevBass)
@@ -261,71 +219,90 @@ internal object SpotifyMixPlanning {
         }
         if (quiet / count > 0.85) return null
 
-        var pivot = 0.5
-        var pivotCost = Double.POSITIVE_INFINITY
         val bar = 4 / ratio.strideA
-        val handoffs = (bar until count step bar).filter { it in count / 4..3 * count / 4 }.ifEmpty { listOf(count / 2) }
+        var pivotStep = count / 2
+        var pivotCost = Double.POSITIVE_INFINITY
+        val handoffs = (bar until count step bar).filter { it in count / 4..3 * count / 4 }.ifEmpty { listOf(pivotStep) }
         for (offset in handoffs) {
             val i = from.start + offset * ratio.strideA
             val j = to.start + offset * ratio.strideB
             val voice = x.value(i, DspMixFeatures.VOICE) + y.value(j, DspMixFeatures.VOICE)
             val novelty = 0.55 * (x.boundaries[i] + y.boundaries[j]) +
                 0.45 * (x.phraseBoundaries[i] + y.phraseBoundaries[j])
-            val phase = (x.times[i] - from.time) / duration
-            val levelGap = if (out.levels.detailed && into.levels.detailed)
-                abs(out.levels.level(x.times[i]) - into.levels.level(y.times[j])).coerceAtMost(18.0) / 18 else 0.0
-            val cost = voice - novelty * 0.7 + abs(phase - 0.5) + 0.25 * levelGap
+            val phase = offset.toDouble() / count
+            val phaseError = if (tempo == null) abs(deviations[offset] - deviations[offset].coerceIn(minShift, maxShift)) else 0.0
+            val cost = voice - novelty * 0.7 + abs(phase - 0.5) + phaseError / beat
             if (cost < pivotCost) {
-                pivot = phase.coerceIn(0.25, 0.75)
+                pivotStep = offset
                 pivotCost = cost
             }
         }
-        val pivotStep = (pivot * count).roundToInt().coerceIn(0, count - 1)
-        var incomingDropPeak = 0.0
-        for (offset in (pivotStep - 2).coerceAtLeast(0)..(pivotStep + 2).coerceAtMost(count)) {
-            val j = (to.start + offset * ratio.strideB).coerceIn(y.drops.indices)
-            incomingDropPeak = maxOf(incomingDropPeak, y.drops[j].toDouble())
+        val shift = if (tempo != null) 0.0 else deviations[pivotStep].coerceIn(minShift, maxShift)
+        val cueB = to.time + shift
+        val drift = if (tempo != null) 0.0 else maxOf(abs(low - shift), abs(high - shift))
+        val pivotIndex = from.start + pivotStep * ratio.strideA
+        var pivot = tempo?.beatPhase(pivotStep) ?: ((x.times[pivotIndex] - from.time) / duration).coerceIn(0.25, 0.75)
+        val mask = vocalOverlap / power
+        val lowOverlap = bass / power
+        val harmonicDistance = sqrt(chroma / (2 * power))
+        val drums = percussion / power
+        val gentle = (bars >= 8 || maxOf(from.bpm, to.bpm) < 95.0) && bassChange / (count - 1) < 0.14
+        val leadingVoice = (voiceAFirstHalf - voiceBFirstHalf) / firstHalfCount
+        // Drop cuts are only safe on an actual incoming accent. Finish the
+        // short gain ramp and the low-frequency swap before its attack.
+        val dropStep = ((pivotStep - 2).coerceAtLeast(1)..(pivotStep + 2).coerceAtMost(count - 1))
+            .maxBy { y.drops[to.start + it * ratio.strideB] - 0.02 * abs(it - pivotStep) }
+        val dropIndex = to.start + dropStep * ratio.strideB
+        val dropTime = y.times[dropIndex] - cueB
+        val dropPhase = (tempo?.playbackSeconds(dropTime, false) ?: dropTime) / duration
+        val dropCut = bars <= 4 && dropPhase in 0.28..0.75 && y.drops[dropIndex] >= 0.55 &&
+            lowOverlap > 0.14 && mask < 0.018 && (tempo != null || abs(deviations[dropStep] - shift) < 0.040)
+        val drumDrift = if (tempo == null) drums * (drift / 0.10).coerceAtMost(1.5) else 0.0
+        val focused = mask > 0.010 || harmonicDistance > 0.52 || drumDrift > 0.042
+        val eq = when {
+            lowOverlap > 0.14 -> "fast-bass-cut"
+            lowOverlap > 0.09 -> "bass-cut-fast"
+            else -> "none"
         }
-        val avgVoiceAFirst = if (firstHalfCount > 0) voiceAFirstHalf / firstHalfCount else 0.0
-        val avgVoiceBFirst = if (firstHalfCount > 0) voiceBFirstHalf / firstHalfCount else 0.0
-        val avgBassChange = if (count > 1) bassChange / (count - 1) else 0.0
-        val tail = ((x.audibleEnd - x.times[from.end]) / 60).coerceIn(0.0, 1.0)
-        val head = ((to.time - y.audibleStart) / 60).coerceIn(0.0, 1.0)
+        val (volume, bassMode, filter) = when {
+            dropCut -> {
+                pivot = dropPhase - 0.125 / (4 * bars)
+                Triple("dip-cut", "bass-gap", "none")
+            }
+            leadingVoice > 0.08 && mask < 0.012 && drumDrift < 0.04 ->
+                Triple("duck-bed", eq, "low-out")
+            gentle && lowOverlap < 0.14 && !focused && drums < 0.025 ->
+                Triple("slow-melt", eq, "low-out-full")
+            else -> Triple(if (focused) "mix-handoff" else "mix-power", eq,
+                if (mask > 0.020) "low-out" else "none")
+        }
+        val plan = Plan(
+            milliseconds(from.time), milliseconds(cueB), from.bpm, to.bpm, bars, volume,
+            bassMode != "none", pivot, filter, eq = bassMode, snap = true, tempo = tempo
+        )
+        val endA = from.time + from.duration
+        val endB = cueB + (tempo?.sourceSeconds(false) ?: duration)
+        val tail = out.levels.programBetween(endA, a.duration)
+        val head = into.levels.programBetween(0.0, cueB)
         val startPhrase = 0.35 * x.phraseBoundaries[from.start] + 0.65 * y.phraseBoundaries[to.start]
         val endPhrase = 0.45 * x.phraseBoundaries[from.end] + 0.55 * y.phraseBoundaries[to.end]
-        val phraseAlignment = (0.45 * startPhrase + 0.55 * endPhrase).coerceIn(0.0, 1.0)
-        val dropAlignment = (0.35 * x.drops[from.end] + 0.65 * y.drops[to.end]).coerceIn(0.0, 1.0)
-        val costs = doubleArrayOf(
-            sqrt(timbre / (2 * power)), sqrt(chroma / (2 * power)), quiet / count,
-            0.65 * vocals / count + 0.35 * vocalOverlap / power,
-            1.0 - dropAlignment,
-            1.0 - phraseAlignment,
-            drift / driftLimit, (tail + head) / 2
-        )
-        // The paper's matrix remains the primary objective. Check loudness under the intended fade
-        // as well, since this implementation plays at native speed and does not stretch the decks.
-        val renderCost = if (out.levels.detailed && into.levels.detailed) {
-            val edgeA = out.levels.contextPower(from.time - 0.25)
-            val edgeB = into.levels.contextPower(cueB + duration + 0.25)
-            val focused = vocalOverlap / power > 0.12 || sqrt(chroma / (2 * power)) > 0.52
-            val irregularity = (0..7).sumOf { i ->
-                val u = (i + 0.5) / 8
-                val weight = incomingMixPower(u, pivot, focused)
-                val currentA = MixLoudness.power(out.levels.level(from.time + duration * u))
-                val currentB = MixLoudness.power(into.levels.level(cueB + duration * u))
-                val mixed = (1 - weight) * currentA + weight * currentB
-                val target = (1 - u) * edgeA + u * edgeB
-                (abs(MixLoudness.decibels(mixed) - MixLoudness.decibels(target)) - 2).coerceIn(0.0, 14.0)
-            } / 8
-            val outgoingLoss = out.levels.programBetween(from.time + duration, a.duration)
-            val incomingLoss = into.levels.programBetween(0.0, cueB)
-            0.043 * irregularity + 0.023 * (outgoingLoss / 7).coerceAtMost(2.0) +
-                0.025 * (incomingLoss / 7).coerceAtMost(2.0)
-        } else 0.0
-        return Candidate(
-            from, cueB, drift, drift / beat, bars, costs, bass / power, vocalOverlap / power, pivot, renderCost,
-            avgVoiceAFirst, avgVoiceBFirst, incomingDropPeak, avgBassChange
-        )
+        val phrase = 0.45 * startPhrase + 0.55 * endPhrase
+        val drop = 0.35 * x.drops[from.end] + 0.65 * y.drops[to.end]
+        val lengthCost = when (bars) {
+            1 -> 0.135
+            2 -> 0.07
+            8 -> 0.045 + mask * 0.35
+            else -> 0.0
+        }
+        // Keep a cost for every additional second of audible program. A cap would
+        // make skipping an entire verse as cheap as skipping the start of it.
+        fun trim(seconds: Double) = 0.0035 * seconds + 0.0025 * (seconds - 12.0).coerceAtLeast(0.0)
+        val score = 0.17 * sqrt(timbre / (2 * power)) + 0.17 * harmonicDistance + 0.10 * quiet / count +
+            0.24 * vocals / count + 0.55 * mask + 0.07 * (1.0 - drop) + 0.16 * (1.0 - phrase) +
+            0.08 * drift / driftLimit + 0.48 * drumDrift + lengthCost +
+            trim(tail) + trim(head) +
+            SpotifyBlendCost.screen(plan, out.levels, into.levels, endA, endB)
+        return Candidate(plan, drift, lowOverlap, mask, score, ratio)
     }
 
     data class EdgeProfile(

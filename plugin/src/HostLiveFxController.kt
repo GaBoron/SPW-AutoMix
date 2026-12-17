@@ -3,23 +3,25 @@ package automix
 import com.sun.jna.Memory
 import java.lang.ref.WeakReference
 
-internal data class LiveTransitionSpec(
+internal data class LiveTransitionSpec @JvmOverloads constructor(
     val window: TransitionWindow,
     val threeBand: Boolean,
-    val reverb: TransitionEffect?
+    val reverb: TransitionEffect?,
+    val tempo: MixTempo? = null
 ) {
-    val active: Boolean get() = threeBand || reverb != null
+    val active: Boolean get() = threeBand || reverb != null || tempo != null
 }
 
 /**
- * Manages extra real-time BASS_FX slots (Three-Band Mid/High EQ and Freeverb) alongside SPW's
- * native Morvanium automation clock. All FX handles are bound to the host's session lifecycle and
- * removed deterministically on cleanup or plugin stop.
+ * Runs three-band EQ, Freeverb and tempo automation on SPW's Morvanium clock.
+ * FX handles and tempo changes belong to a single host transition.
  */
 internal class HostLiveFxController(
     private val targets: HostLiveSessionTargets,
     private val onFailure: (String) -> Unit
 ) {
+    val supportsTempo get() = targets.supportsTempo
+
     private class PendingEntry(val planRef: WeakReference<Any>, val spec: LiveTransitionSpec)
 
     private class ActiveSession(
@@ -31,7 +33,8 @@ internal class HostLiveFxController(
         val outHighFx: Int,
         val inMidFx: Int,
         val inHighFx: Int,
-        val reverbFx: Int
+        val reverbFx: Int,
+        val tempo: HostLiveTempo?
     ) {
         // Reused per-session native parameter buffers avoid allocation during 25 ms automation ticks.
         val bqfBuffer = Memory(HostBassLiveFilter.BQF_SIZE)
@@ -133,7 +136,10 @@ internal class HostLiveFxController(
                 outHighFx = outHighFx,
                 inMidFx = inMidFx,
                 inHighFx = inHighFx,
-                reverbFx = reverbFx
+                reverbFx = reverbFx,
+                tempo = spec.tempo?.let { tempo ->
+                    targets.tempoActive(session)?.let { active -> HostLiveTempo.attach(outChannel, inChannel, tempo, active) }
+                }
             )
             // Apply initial parameters before publishing; roll back all created FX if any write fails.
             try {
@@ -155,7 +161,7 @@ internal class HostLiveFxController(
             }
             replaced?.let(::detach)
         } catch (failure: Throwable) {
-            onFailure(failure.message ?: failure.javaClass.simpleName)
+            if (spec.threeBand || spec.reverb != null) onFailure(failure.message ?: failure.javaClass.simpleName)
         }
     }
 
@@ -173,7 +179,7 @@ internal class HostLiveFxController(
                     if (active[stateKey] === state) active.remove(stateKey) else null
                 }
                 removed?.let(::detach)
-                onFailure(it.message ?: it.javaClass.simpleName)
+                if (state.spec.threeBand || state.spec.reverb != null) onFailure(it.message ?: it.javaClass.simpleName)
             }
     }
 
@@ -199,6 +205,7 @@ internal class HostLiveFxController(
     private fun applyAtProgress(state: ActiveSession, progress: Double) {
         synchronized(state) {
             if (state.detached) return
+            state.tempo?.update(progress)
             val window = state.spec.window
             val phase = window.phase(progress)
             if (state.spec.threeBand) {
@@ -233,6 +240,7 @@ internal class HostLiveFxController(
         synchronized(state) {
             if (state.detached) return
             state.detached = true
+            state.tempo?.close()
             removeFxQuietly(state.bridge, state.outgoingChannel, state.outMidFx)
             removeFxQuietly(state.bridge, state.outgoingChannel, state.outHighFx)
             removeFxQuietly(state.bridge, state.incomingChannel, state.inMidFx)

@@ -36,7 +36,15 @@ fun main(args: Array<String>) {
     checkPreviewMasterVolume()
     val comparison = SpotifyMixPlanning.transition(outgoing, incoming, outgoingFeatures, incomingFeatures)
     val plan = comparison.plan
-    check(plan.valid() && plan.window(120_000, 120_000)?.durationMs == 8000L) { comparison }
+    check(plan.valid() && plan.window(120_000, 120_000)?.durationMs == 7840L) { comparison }
+    val tempo = checkNotNull(plan.beatTempo)
+    check(Plan.read(plan.json()) == plan)
+    check(Plan.read(plan.copy(snap = false).json()).beatTempo == tempo)
+    check(plan.copy(volume = "off").originalSpeed().noMix)
+    check(plan.withBars(2, 120_000, 120_000).beatTempo == null)
+    check(plan.originalSpeed().duration == 8.0 && plan.originalSpeed().beatTempo == null)
+    checkBeatClocks(tempo)
+    checkTimeStretch(tempo)
     check(plan.cueA + plan.duration in 90.0..119.7 && plan.cueB in 0.0..24.0)
     check(comparison.reasons.first().contains("强拍窗口"))
     val lowConfidence = SpotifyMixPlanning.transition(outgoing, incoming.copy(bpmConfidence = 0.1),
@@ -77,6 +85,7 @@ fun main(args: Array<String>) {
         checkAuditionLoudness(root)
         val a = synthesize(root.resolve("outgoing.wav"), 120.0, doubleArrayOf(196.0, 247.0, 294.0))
         val b = synthesize(root.resolve("incoming.wav"), 125.0, doubleArrayOf(294.0, 370.0, 440.0))
+        checkLiveTempo(a, tempo)
         checkDataLifecycle(root, a, plan)
         validateCache(root.resolve("cache"), a.toString(), b.toString())
         if (Worker::class.java.getResource("/automix-runtime.zip") != null) {
@@ -363,6 +372,41 @@ private fun verifyProgressiveBeats(root: Path, a: String, b: String) = runBlocki
     }
 }
 
+private fun checkBeatClocks(tempo: MixTempo) {
+    check(tempo.rateA(0.0) == 1.0 && tempo.rateB(1.0) == 1.0)
+    // Integrate the same rate commands that a host sends at 25 ms intervals.
+    var a = 0.0
+    var b = 0.0
+    var output = 0.0
+    for (beat in 1..16) {
+        val end = tempo.playbackSeconds(beat * 0.50, true)
+        check(abs(end - tempo.playbackSeconds(beat * 0.48, false)) < 1e-6)
+        while (output < end) {
+            val step = minOf(0.025, end - output)
+            a += step * tempo.rateA(output / tempo.duration)
+            b += step * tempo.rateB(output / tempo.duration)
+            output += step
+        }
+        check(abs(a - beat * 0.50) < 0.004 && abs(b - beat * 0.48) < 0.004)
+    }
+    val regular = (0..16).map { it * 500 }
+    val missed = regular.toMutableList().apply { this[8] += 110 }
+    check(MixTempo.fit(regular, missed) == null)
+    val jitter = (0..16).map { it * 480 + if (it % 2 == 1) 11 else 0 }
+    check(MixTempo.create(regular, jitter) == null)
+    val fitted = checkNotNull(MixTempo.fit(regular, jitter))
+    check(fitted.sourceSeconds(true) == 8.0 && fitted.sourceSeconds(false) == 7.68)
+    for (i in jitter.indices) {
+        check(abs(fitted.playbackSeconds(regular[i] / 1000.0, true) -
+            fitted.playbackSeconds(jitter[i] / 1000.0, false)) < 0.020)
+    }
+    check(MixTempo.create(regular, regular) == null)
+    check(MixTempo.create(regular, (0..16).map { it * 450 }) == null)
+    val reverse = checkNotNull(MixTempo.create((0..16).map { it * 480 }, regular))
+    check(reverse.rateB(0.0) > 1.0 && reverse.rateA(1.0) < 1.0)
+    println("PASS tempo clocks align all 16 beats in both directions and reject unstable grids")
+}
+
 private fun checkBeatSearch(outgoing: DspProfile, features: DspMixFeatures) {
     fun plan(bpm: Double): DspRecommendation {
         val (incoming, incomingFeatures) = fixture(bpm, "9B")
@@ -380,7 +424,37 @@ private fun checkBeatSearch(outgoing: DspProfile, features: DspMixFeatures) {
     check(ordinary.plan.snap && "普通拍点" in ordinary.reasons.first()) { ordinary }
     val coarse = SpotifyMixPlanning.transition(outgoing, outgoing, null, features)
     check(!coarse.plan.snap && "不锁拍" in coarse.reasons.first() && coarse.plan.window(120_000, 120_000) != null)
+    val local = SpotifyMixPlanning.transition(outgoing.copy(outroBpm = 100.0),
+        outgoing.copy(introBpm = 100.0), features, features).plan
+    check(local.bpmA == 120.0 && local.bpmB == 120.0 && local.duration == 8.0 && local.beatTempo == null)
+    val accents = features.copy(drops = FloatArray(features.times.size) { if (it % 4 == 1) 0.9f else 0f })
+    val drop = SpotifyMixPlanning.transition(outgoing, outgoing, features, accents).plan
+    check(drop.volume == "dip-cut")
+    val attack = drop.cueB + drop.duration * drop.pivot + 0.125 * 0.5
+    check(abs(attack % 2 - 0.5) < 0.001 && drop.eqEnvelope(1)!!.attenuationAt((attack - drop.cueB) / drop.duration) < 0.01)
+    checkSingleAccent()
     println("PASS one-bar beatmatch, half/double tempo, regular-beat search, and unaligned spectral handoff")
+}
+
+private fun checkSingleAccent() {
+    fun drums(bpm: Double, lead: Double): Pair<DspProfile, DspMixFeatures> {
+        val (profile, features) = fixture(bpm, "8A")
+        val times = profile.beats.map { it + lead }.toDoubleArray()
+        val downbeats = profile.downbeats.map { it + lead }.toDoubleArray()
+        val descriptors = features.descriptors.copyOf()
+        for (i in times.indices) descriptors[i * DspMixFeatures.WIDTH + DspMixFeatures.PERC] = 0.35f
+        return profile.copy(beats = times, downbeats = downbeats) to features.copy(times = times,
+            descriptors = descriptors, loudness100ms = FloatArray(1200) { -14f })
+    }
+    val (a, x) = drums(120.0, 0.13)
+    val (b, y) = drums(90.0, 0.47)
+    val plan = SpotifyMixPlanning.transition(a, b, x, y).plan
+    val handover = plan.duration * plan.pivot
+    check(!plan.snap && plan.beatTempo == null && plan.bars == 1)
+    check(a.downbeats.any { abs(it - plan.cueA - handover) < 0.001 }) { plan }
+    check(b.downbeats.any { abs(it - plan.cueB - handover) < 0.001 }) { plan }
+    val unreliable = SpotifyMixPlanning.transition(a, b.copy(bpmConfidence = 0.1), x, y)
+    check("对齐一次强拍" !in unreliable.reasons.first())
 }
 
 private fun checkQuietProgramAndGainCurves() {

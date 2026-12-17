@@ -410,7 +410,7 @@ internal class HostPlayback(symbols: HostSymbols) {
             return message ?: "已替换转场计划 · 原速交接"
         }
 
-        val p = savedPlan ?: recommended ?: run {
+        val selected = savedPlan ?: recommended ?: run {
             if (!nativeActive && keepGapless) return null
             val ba = bpmA ?: return fallback()
             val bb = bpmB ?: return fallback()
@@ -457,16 +457,20 @@ internal class HostPlayback(symbols: HostSymbols) {
             if (nativeLength <= shortLimit) return fallback()
             Plan(shortStart / 1000.0, max(0L, nativeEntry) / 1000.0, ba, bb, 2, "smooth", false, .5)
         }
-        if (!p.valid()) {
+        if (!selected.valid()) {
             return fallback("曲对参数无效，使用原速回退")
         }
+        val liveFx = liveFxController
+        val p = if (selected.beatTempo != null &&
+            (!spectralOK || liveFx?.supportsTempo != true || !supportsTempo(call.args[2]))) {
+            selected.originalSpeed()
+        } else selected
         if (p.noMix) {
             if (lenA <= 0L || lenB <= 0L) return "曲目时长不可用，沿用 SPW"
             installGapless()
             return "已替换转场计划 · 无过渡效果"
         }
         fun supports(code: String) = spectral.invoke(call.args[4], code) == true
-        val liveFx = liveFxController
         val applyLiveThreeBand = p.previewOnlyEq && liveThreeBand.value && liveFx != null && spectralOK
         val applyLiveReverb = p.effect.reverb && liveReverb.value && liveFx != null && spectralOK
         val supportsEq = p.eq != "none" && (!p.previewOnlyEq || applyLiveThreeBand) && spectralOK
@@ -517,13 +521,14 @@ internal class HostPlayback(symbols: HostSymbols) {
             add(0, "echo_feedback", listOf(0.0 to feedback, 1.0 to feedback))
             add(0, "echo_wet", window.echoWetKnots())
         }
-        if (applyLiveReverb && curves.isEmpty()) {
-            // Bit-transparent 0 dB carrier ensures Morvanium runs installEffects / 25 ms updateEffects / cleanup
-            // even when reverb is used without any other EQ, filter, or echo curve.
+        val tempo = p.tempoFor(window)
+        if ((applyLiveReverb || tempo != null) && curves.isEmpty()) {
+            // A neutral carrier enables the mixer clock even without an audible effect.
             val carrierKnots = window.effectKnots(p.effect).map { (u, _) -> u to 0.0 }
             add(0, "low_shelf_gain_db", carrierKnots)
         }
-        val name = if (p.snap && Plan.canAlignBeatMatch(p.bpmA, p.bpmB, p.bars)) "BEAT_ALIGNED" else "ENERGY_CROSSFADE"
+        val name = if (tempo != null || p.snap && Plan.canAlignBeatMatch(p.bpmA, p.bpmB, p.bars))
+            "BEAT_ALIGNED" else "ENERGY_CROSSFADE"
         val scene = when {
             (applyEcho || applyLiveReverb) && !applyEq -> "ECHO_RELEASE"
             applyEq -> "SPECTRAL_HANDOFF"
@@ -535,26 +540,32 @@ internal class HostPlayback(symbols: HostSymbols) {
             else -> "transparent_blend"
         }
         val installedPlan = install(name, effStart, effEntry, effDur, points, curves, scene, strategyName)
-        if (applyLiveThreeBand || applyLiveReverb) {
-            liveFx.register(
+        if (applyLiveThreeBand || applyLiveReverb || tempo != null) {
+            liveFx?.register(
                 installedPlan,
                 LiveTransitionSpec(
                     window = window,
                     threeBand = applyLiveThreeBand,
-                    reverb = p.effect.takeIf { applyLiveReverb }
+                    reverb = p.effect.takeIf { applyLiveReverb },
+                    tempo = tempo
                 )
             )
         }
 
+        val clock = when {
+            tempo != null -> "逐拍保调变速 · "
+            selected.beatTempo != null -> "原速对拍 · "
+            else -> ""
+        }
         return if (recommended != null) {
-            "已替换转场计划 · 自动 · ${p.bars} 小节 (${fmtCue(effStart)}→${fmtCue(effEntry)})"
+            "已替换转场计划 · 自动 · $clock${p.bars} 小节 (${fmtCue(effStart)}→${fmtCue(effEntry)})"
         } else if (savedPlan == null) {
             "已替换转场计划 · 原速自动过渡 · ${p.bars} 小节"
         } else {
             val presetLabel = Plan.presets.firstOrNull { it.matches(p) }?.label
                 ?: Plan.volumes[p.volume]
                 ?: "自定义"
-            "已替换转场计划 · $presetLabel · ${p.bars} 小节 (${fmtCue(effStart)}→${fmtCue(effEntry)})"
+            "已替换转场计划 · $presetLabel · $clock${p.bars} 小节 (${fmtCue(effStart)}→${fmtCue(effEntry)})"
         }
     }
 

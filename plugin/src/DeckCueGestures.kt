@@ -50,7 +50,8 @@ private fun snapAlignedCue(
     downbeatTolSec: Double,
     beatTolSec: Double
 ): CueAlignment? {
-    val dur = plan.duration
+    // Moving either cue invalidates the analyzed beat map.
+    val dur = plan.bars * 240.0 / plan.bpmA
     val moving = if (movingIdx == 0) waveA else waveB
     val fixed = if (movingIdx == 0) waveB else waveA
     val fixedCue = if (movingIdx == 0) plan.cueB else plan.cueA
@@ -69,7 +70,7 @@ private fun snapAlignedCue(
             if (movingBeat.second > tolSec) continue
             val cue = movingBeat.first - offset
             if (cue !in minCue..maxCue) continue
-            val candidate = if (movingIdx == 0) plan.copy(cueA = cue) else plan.copy(cueB = cue)
+            val candidate = if (movingIdx == 0) plan.copy(cueA = cue, tempo = null) else plan.copy(cueB = cue, tempo = null)
             val window = candidate.window(lengthA, lengthB) ?: continue
             val start = window.leadMs / 1000.0
             val end = (window.leadMs + window.durationMs) / 1000.0

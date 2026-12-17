@@ -90,6 +90,12 @@ internal class HostMixTargets(symbols: HostSymbols) {
     val duration = symbols.dataField(planType, "durationMs", "J")
     val speedA = symbols.dataField(planType, "outgoingPlaybackRate", "D")
     val speedB = symbols.dataField(planType, "incomingPlaybackRate", "D")
+    private val pitchPreserving = runCatching {
+        symbols.dataField(capabilitiesType, "pitchPreservingTimeStretch", "Z")
+    }.getOrNull()
+
+    fun supportsTempo(capabilities: Any?) =
+        capabilities != null && pitchPreserving?.getBoolean(capabilities) == true
     val active = symbols.method(planType.method("过渡启用状态") {
         it.isPublic && !it.isStatic && it.symbol.descriptor == "()Z"
     }.symbol)

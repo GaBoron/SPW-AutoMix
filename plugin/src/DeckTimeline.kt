@@ -58,7 +58,9 @@ internal fun StackedTimelineMinimap(
 
     val duration = plan.duration
     val raster = remember { WaveformRaster() }
-    val waveform = remember(lowA, midA, highA, lowB, midB, highB, tMin, totalSpan, bStart, duration, palette) {
+    val waveform = remember(lowA, midA, highA, lowB, midB, highB, tMin, totalSpan, bStart, duration, plan.beatTempo, palette) {
+        val clockA = DeckClock(plan, outgoing = true)
+        val clockB = DeckClock(plan, outgoing = false)
         Modifier.cacheWaveform(raster) {
             val w = size.width
             val h = size.height
@@ -75,13 +77,13 @@ internal fun StackedTimelineMinimap(
                 val midScale = halfH * 0.36f
                 val highScale = halfH * palette.waveHighScale
 
-                drawPath(lowA.path(tMin, totalSpan, w, centerYA, lowScale), palette.waveLow)
-                drawPath(midA.path(tMin, totalSpan, w, centerYA, midScale), palette.waveMid)
-                drawPath(highA.path(tMin, totalSpan, w, centerYA, highScale), palette.waveHigh)
+                drawPath(lowA.path(tMin, totalSpan, w, centerYA, lowScale, clockA), palette.waveLow)
+                drawPath(midA.path(tMin, totalSpan, w, centerYA, midScale, clockA), palette.waveMid)
+                drawPath(highA.path(tMin, totalSpan, w, centerYA, highScale, clockA), palette.waveHigh)
 
-                drawPath(lowB.path(tMin - bStart, totalSpan, w, centerYB, lowScale), palette.waveLow)
-                drawPath(midB.path(tMin - bStart, totalSpan, w, centerYB, midScale), palette.waveMid)
-                drawPath(highB.path(tMin - bStart, totalSpan, w, centerYB, highScale), palette.waveHigh)
+                drawPath(lowB.path(tMin - bStart, totalSpan, w, centerYB, lowScale, clockB), palette.waveLow)
+                drawPath(midB.path(tMin - bStart, totalSpan, w, centerYB, midScale, clockB), palette.waveMid)
+                drawPath(highB.path(tMin - bStart, totalSpan, w, centerYB, highScale, clockB), palette.waveHigh)
             }
 
             drawLine(palette.centerLine, Offset(0f, halfH), Offset(w, halfH), 0.5.dp.toPx())
@@ -117,12 +119,12 @@ internal fun StackedTimelineMinimap(
                     val p = curPlan
                     val pMin = (p.cueA + p.duration * 0.5) - halfSpan
                     val tHit = pMin + (pos.x / size.width) * totalSpan
-                    val halfDur = p.duration * 0.5
-                    if (pos.y <= size.height / 2f) {
-                        mover(0, tHit - halfDur, true)
-                    } else {
-                        mover(1, tHit - halfDur - (p.cueA - p.cueB), true)
-                    }
+                    val outgoing = pos.y <= size.height / 2f
+                    val display = if (outgoing) tHit else tHit - (p.cueA - p.cueB)
+                    val source = DeckClock(p, outgoing).sourceTime(display)
+                    // A manual jump clears the tempo map. Center the resulting original-speed window.
+                    val halfDur = p.bars * 120.0 / p.bpmA
+                    mover(if (outgoing) 0 else 1, source - halfDur, true)
                 }
             }
             .pointerInput(waveA, waveB) {
@@ -160,7 +162,8 @@ internal fun BeatGridSeam(
     val duration = plan.duration
     val bars = plan.bars
     val raster = remember { WaveformRaster() }
-    val ticks = remember(waveA.beats, waveA.downbeats, waveB.beats, waveB.downbeats, cueA, cueB, duration, bars, palette) {
+    val tempo = plan.beatTempo
+    val ticks = remember(waveA.beats, waveA.downbeats, waveB.beats, waveB.downbeats, cueA, cueB, duration, bars, tempo, palette) {
         Modifier.cacheWaveform(raster) {
             val w = size.width
             val h = size.height
@@ -171,7 +174,7 @@ internal fun BeatGridSeam(
 
             val totalBeats = 4 * bars
             for (b in 0..totalBeats) {
-                val gx = mixL + mixW * b / totalBeats
+                val gx = mixL + mixW * (tempo?.beatPhase(b)?.toFloat() ?: (b.toFloat() / totalBeats))
                 drawLine(
                     if (b % 4 == 0) palette.barGrid else palette.beatGrid,
                     Offset(gx, 0f),
@@ -194,7 +197,7 @@ internal fun BeatGridSeam(
             fun drawBeatGrid(wave: TrackWaves, cue: Double, topHalf: Boolean) {
                 val top = if (topHalf) midY - tickH else midY
                 for (beat in wave.beats) {
-                    val offset = beat - cue
+                    val offset = tempo?.playbackSeconds(beat - cue, topHalf) ?: (beat - cue)
                     if (offset < uMin) continue
                     if (offset > uMax) break
                     val x = uToX(offset)

@@ -9,6 +9,23 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
+/** The deck's display clock equals source time up to the cue, then follows the mixed audio. */
+internal class DeckClock(plan: Plan, private val outgoing: Boolean) {
+    private val cue = if (outgoing) plan.cueA else plan.cueB
+    private val tempo = plan.beatTempo
+
+    fun displayTime(source: Double): Double =
+        if (tempo == null) source else cue + tempo.playbackSeconds(source - cue, outgoing)
+
+    fun sourceTime(display: Double): Double {
+        if (tempo == null || display <= cue) return display
+        val offset = display - cue
+        val length = tempo.sourceSeconds(outgoing)
+        if (offset >= tempo.duration) return cue + length + (offset - tempo.duration)
+        return cue + length * tempo.sourcePhase(offset / tempo.duration, outgoing)
+    }
+}
+
 /** The worker sends one peak per 20 ms. All display buckets start on the track's own timeline. */
 internal class WaveformEnvelope(private val samples: IntArray, private val useRms: Boolean = false) {
     private var bucketSize = 0
@@ -43,11 +60,12 @@ internal class WaveformEnvelope(private val samples: IntArray, private val useRm
     }
 
     /** Build only the visible section, with the neighboring time points left for the canvas to clip. */
-    fun path(leftSeconds: Double, spanSeconds: Double, width: Float, centerY: Float, scaleY: Float): Path {
+    fun path(leftSeconds: Double, spanSeconds: Double, width: Float, centerY: Float, scaleY: Float, clock: DeckClock): Path {
         val path = Path()
         val trackEnd = samples.size / FRAMES_PER_SECOND
-        val rightSeconds = leftSeconds + spanSeconds
-        if (samples.isEmpty() || width <= 0f || spanSeconds <= 0.0 || rightSeconds <= 0.0 || leftSeconds >= trackEnd) {
+        val start = clock.sourceTime(leftSeconds)
+        val end = clock.sourceTime(leftSeconds + spanSeconds)
+        if (samples.isEmpty() || width <= 0f || spanSeconds <= 0.0 || end <= 0.0 || start >= trackEnd) {
             return path
         }
 
@@ -55,9 +73,9 @@ internal class WaveformEnvelope(private val samples: IntArray, private val useRm
         val framesPerPoint = (2.0 * FRAMES_PER_SECOND / pixelsPerSecond).roundToInt().coerceIn(1, samples.size)
         updateResolution(framesPerPoint)
         val interval = framesPerPoint / FRAMES_PER_SECOND
-        val first = floor(leftSeconds / interval).toInt().coerceIn(0, amplitudes.lastIndex)
-        val last = ceil(rightSeconds / interval).toInt().coerceIn(first, amplitudes.lastIndex)
-        fun x(seconds: Double) = ((seconds - leftSeconds) * pixelsPerSecond).toFloat()
+        val first = floor(start / interval).toInt().coerceIn(0, amplitudes.lastIndex)
+        val last = ceil(end / interval).toInt().coerceIn(first, amplitudes.lastIndex)
+        fun x(seconds: Double) = ((clock.displayTime(seconds) - leftSeconds) * pixelsPerSecond).toFloat()
         fun y(point: Int, direction: Float) = centerY + amplitudes[point] * scaleY * direction
 
         path.moveTo(x(first * interval), y(first, -1f))

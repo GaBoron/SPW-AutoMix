@@ -602,7 +602,6 @@ class MainPlugin(context: PluginContext) : SpwPlugin(context) {
                                 override fun after(call: MethodHookParam) {
                                     if (activation !== state || call.throwable != null) return
                                     if (call.result != true) return
-                                    if (!host.liveThreeBand.value && !host.liveReverb.value) return
                                     controller.onInstallEffects(call.thisObject, call.args.getOrNull(0))
                                 }
                             }
@@ -614,7 +613,6 @@ class MainPlugin(context: PluginContext) : SpwPlugin(context) {
                             object : MethodHook(50) {
                                 override fun after(call: MethodHookParam) {
                                     if (activation !== state || call.throwable != null) return
-                                    if (!host.liveThreeBand.value && !host.liveReverb.value) return
                                     val progress = (call.args.getOrNull(3) as? Double) ?: return
                                     controller.onUpdateEffects(call.args.getOrNull(sessionTargets.updateSessionIndex), progress)
                                 }
